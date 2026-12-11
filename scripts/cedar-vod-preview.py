@@ -42,7 +42,7 @@ def main():
     prefix = '/' + secrets.token_urlsafe(18) + '/'
     lock = threading.Lock()
     stopping = threading.Event()
-    page = b'''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="background:#111;color:white;font:18px sans-serif"><h3>CedarC buffered VOD</h3><video id="v" controls playsinline preload="metadata" width="100%" src="index.m3u8"></video><pre id="stats" style="white-space:pre-wrap"></pre><script>
+    page = rb'''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="background:#111;color:white;font:18px sans-serif"><h3>CedarC buffered VOD</h3><video id="v" controls playsinline preload="metadata" width="100%" src="index.m3u8"></video><pre id="stats" style="white-space:pre-wrap;color:white">Initialising playback diagnostics...</pre><script>
 const v=document.getElementById('v');let waits=0,frames=0,last=0;
 v.addEventListener('waiting',()=>waits++);
 if(v.requestVideoFrameCallback){const frame=()=>{frames++;v.requestVideoFrameCallback(frame)};v.requestVideoFrameCallback(frame)}
