@@ -9,11 +9,55 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import shutil
+import struct
 import subprocess as sp
 import sys
 import tempfile
 import threading
 import time
+
+
+def rebase_fragment(data, number, base, frames_per_segment, rate):
+    """Rebase single-track CFR fMP4 to the absolute movie clock.
+    Fail closed on unexpected box layouts or timescales.
+    """
+    data = bytearray(data)
+    local = (number-base)*frames_per_segment*rate.denominator
+    offset = base*frames_per_segment*rate.denominator
+    found = {b'tfdt':0,b'sidx':0,b'mfhd':0}
+    def walk(start,end):
+        while start < end:
+            if end-start < 8:
+                raise ValueError('Truncated MP4 box')
+            size,typ = struct.unpack_from('>I4s',data,start)
+            if size < 8 or start+size > end:
+                raise ValueError('Unexpected MP4 box size')
+            p = start+8
+            if typ in (b'moof',b'traf'):
+                walk(p,start+size)
+            elif typ in found:
+                found[typ]+=1
+                if typ == b'mfhd':
+                    struct.pack_into('>I',data,p+4,number+1)
+                else:
+                    if typ == b'sidx':
+                        if struct.unpack_from('>I',data,p+8)[0] != rate.numerator:
+                            raise ValueError('Unexpected sidx timescale')
+                        pos=p+12
+                    else:
+                        pos=p+4
+                    if data[p] != 1:
+                        raise ValueError('Expected 64-bit timestamp')
+                    old=struct.unpack_from('>Q',data,pos)[0]
+                    if old != local:
+                        raise ValueError(f'Unexpected local timestamp {old}, expected {local}')
+                    struct.pack_into('>Q',data,pos,old+offset)
+            start+=size
+    walk(0,len(data))
+    if found != {b'tfdt':1,b'sidx':1,b'mfhd':1}:
+        raise ValueError(f'Unexpected fragment layout {found}')
+    return bytes(data)
 
 
 def main():
@@ -29,7 +73,9 @@ def main():
     p.add_argument('--width', type=int, default=1920)
     p.add_argument('--height', type=int, default=1080)
     p.add_argument('--bitrate', type=int, default=4000000)
+    p.add_argument('--fmp4', action='store_true', help='Continuous-clock video and separate AAC audio prototype')
     a = p.parse_args()
+    ext = 'm4s' if a.fmp4 else 'ts'
     source = str(Path(a.source).resolve())
     probe = json.loads(sp.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=avg_frame_rate:format=duration','-of','json',source], timeout=15))
     rate = min(Fraction(probe['streams'][0]['avg_frame_rate']), Fraction(30))
@@ -48,15 +94,40 @@ v.addEventListener('waiting',()=>waits++);
 if(v.requestVideoFrameCallback){const frame=()=>{frames++;v.requestVideoFrameCallback(frame)};v.requestVideoFrameCallback(frame)}
 setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.start(i)<=v.currentTime&&v.buffered.end(i)>=v.currentTime)ahead=v.buffered.end(i)-v.currentTime;const q=v.getVideoPlaybackQuality?.();document.getElementById('stats').textContent='Time: '+v.currentTime.toFixed(2)+' / '+v.duration.toFixed(2)+'\nBuffered ahead: '+ahead.toFixed(2)+' s\nWaiting events: '+waits+'\nDisplayed callbacks/s: '+(frames-last)+'\nDropped / total: '+(q?q.droppedVideoFrames+' / '+q.totalVideoFrames:'unavailable')+'\nReady state: '+v.readyState;last=frames},1000)
 </script></body>'''
-    lines = ['#EXTM3U','#EXT-X-VERSION:3',f'#EXT-X-TARGETDURATION:{math.ceil(step)}','#EXT-X-MEDIA-SEQUENCE:0','#EXT-X-PLAYLIST-TYPE:VOD','#EXT-X-INDEPENDENT-SEGMENTS']
+    lines = ['#EXTM3U','#EXT-X-VERSION:7' if a.fmp4 else '#EXT-X-VERSION:3',f'#EXT-X-TARGETDURATION:{math.ceil(step)}','#EXT-X-MEDIA-SEQUENCE:0','#EXT-X-PLAYLIST-TYPE:VOD','#EXT-X-INDEPENDENT-SEGMENTS']
+    if a.fmp4:
+        lines.append('#EXT-X-MAP:URI="video-init.mp4"')
+        page = page.replace(b'CedarC buffered VOD',b'CedarC continuous-clock fMP4').replace(b'src="index.m3u8"',b'src="master.m3u8"')
     for n in range(count):
-        if n and n % a.batch == 0:
+        if not a.fmp4 and n and n % a.batch == 0:
             lines.append('#EXT-X-DISCONTINUITY')
-        lines.extend([f'#EXTINF:{float(min(step,duration-n*step)):.6f},',f'segment-{n}.ts'])
+        lines.extend([f'#EXTINF:{float(min(step,duration-n*step)):.6f},',f'segment-{n}.{ext}'])
     playlist = ('\n'.join(lines+['#EXT-X-ENDLIST'])+'\n').encode()
+    master = ('#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n'
+              '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Original AAC",DEFAULT=YES,AUTOSELECT=YES,URI="audio/index.m3u8"\n'
+              f'#EXT-X-STREAM-INF:BANDWIDTH={a.bitrate*2+1000000},AUDIO="audio"\nindex.m3u8\n').encode()
+    cache_parent = str(Path(a.lock).resolve().parent) if a.fmp4 else None
+    if a.fmp4:
+        # /tmp may be RAM-backed on this small board. Store the full audio
+        # rendition beside the encoder instead, with a conservative space gate.
+        if shutil.disk_usage(cache_parent).free < Path(source).stat().st_size + 128*1024*1024:
+            raise RuntimeError('Insufficient free disk space for temporary audio rendition')
+        audio_probe = json.loads(sp.check_output(['ffprobe','-v','error','-select_streams','a:0','-show_entries','stream=codec_name,profile','-of','json',source],timeout=15))
+        audio_stream = audio_probe['streams'][0]
+        if audio_stream.get('codec_name') != 'aac' or audio_stream.get('profile') != 'LC':
+            raise ValueError('This prototype requires original AAC-LC audio')
 
-    with tempfile.TemporaryDirectory(prefix='cedar-vod-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='cedar-vod-',dir=cache_parent) as tmp:
         root = Path(tmp)
+        if a.fmp4:
+            audio_dir = root/'audio'
+            audio_dir.mkdir()
+            print('Preparing original AAC audio once (stream copy only)...',flush=True)
+            sp.run(['ffmpeg','-v','error','-nostdin','-y','-i',source,'-map','0:a:0','-c:a','copy','-vn','-sn','-dn','-f','hls','-hls_time','2','-hls_list_size','0','-hls_playlist_type','vod','-hls_segment_type','fmp4','-hls_segment_filename',str(audio_dir/'audio_%05d.m4s'),str(audio_dir/'index.m3u8')],check=True,timeout=300)
+            audio_manifest = audio_dir/'index.m3u8'
+            audio_manifest.write_text(re.sub(r'#EXT-X-TARGETDURATION:\d+',f'#EXT-X-TARGETDURATION:{math.ceil(step)}',audio_manifest.read_text()))
+            print('Audio ready; no per-batch AAC encoder restarts',flush=True)
+        video_init = None
         active = None
         last_requested = None
         last_request_time = 0.0
@@ -87,7 +158,7 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                 manifest = (directory/'index.m3u8').read_text()
                 expected = min(a.batch,count-base)
                 if '#EXT-X-ENDLIST' not in manifest or any(
-                    f'segment_{k:05d}.ts' not in manifest.splitlines()
+                    f'segment_{k:05d}.{ext}' not in manifest.splitlines()
                     for k in range(expected)
                 ):
                     import shutil
@@ -104,6 +175,8 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
             start = base*step
             length = min(step*a.batch, duration-start)
             cmd = [sys.executable,a.worker,'--source',source,'--output',str(directory),'--encoder',a.encoder,'--lock',a.lock,'--start',str(float(start)),'--duration',str(float(length)),'--hls-time','2','--width',str(a.width),'--height',str(a.height),'--bitrate',str(a.bitrate)]
+            if a.fmp4:
+                cmd.append('--fmp4-video')
             t = time.monotonic()
             with open(directory/'worker.log','w') as log:
                 proc = sp.Popen(cmd,stdout=log,stderr=log)
@@ -131,7 +204,7 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                     lock.release()
 
         def segment(n):
-            nonlocal active,last_requested,last_request_time
+            nonlocal active,last_requested,last_request_time,video_init
             with lock:
                 if stopping.is_set():
                     raise RuntimeError('Preview stopping')
@@ -139,7 +212,7 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                 last_requested,last_request_time = n,t
                 base = n // a.batch * a.batch
                 directory = root / f'batch-{base}'
-                name = f'segment_{n-base:05d}.ts'
+                name = f'segment_{n-base:05d}.{ext}'
                 output = directory / name
                 def ready():
                     try:
@@ -176,7 +249,20 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                         shutil.rmtree(old,ignore_errors=True)
                         completed.discard(int(old.name.split('-')[-1]))
                 print(f'Chunk {n}: {float(n*step):.3f}s, request {time.monotonic()-t:.3f}s',flush=True)
-                return output.read_bytes()
+                data = output.read_bytes()
+                if a.fmp4:
+                    init = (directory/'init.mp4').read_bytes()
+                    if video_init is None:
+                        video_init = init
+                    elif video_init != init:
+                        raise RuntimeError('Encoder initialization changed between batches')
+                    data = rebase_fragment(data,n,base,round(rate)*2,rate)
+                return data
+
+        def init_segment():
+            if video_init is None:
+                segment(0)
+            return video_init
 
         producer = threading.Thread(target=prefetch,daemon=True)
         producer.start()
@@ -194,11 +280,21 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                         data, mime = page, 'text/html; charset=utf-8'
                     elif name == 'index.m3u8':
                         data, mime = playlist, 'application/vnd.apple.mpegurl'
+                    elif a.fmp4 and name == 'master.m3u8':
+                        data, mime = master, 'application/vnd.apple.mpegurl'
+                    elif a.fmp4 and name == 'video-init.mp4':
+                        data, mime = init_segment(), 'video/mp4'
+                    elif a.fmp4 and re.fullmatch(r'audio/(?:index\.m3u8|init\.mp4|audio_\d+\.m4s)',name):
+                        file = root/name
+                        if not file.is_file():
+                            self.send_error(404); return
+                        data = file.read_bytes()
+                        mime = 'application/vnd.apple.mpegurl' if name.endswith('.m3u8') else 'audio/mp4'
                     else:
-                        m = re.fullmatch(r'segment-(\d+)\.ts',name)
+                        m = re.fullmatch(r'segment-(\d+)\.'+ext,name)
                         if not m or int(m[1]) >= count:
                             self.send_error(404); return
-                        data, mime = segment(int(m[1])), 'video/mp2t'
+                        data, mime = segment(int(m[1])), 'video/mp4' if a.fmp4 else 'video/mp2t'
                 except Exception as exc:
                     print(str(exc),flush=True)
                     self.send_error(503,'Chunk unavailable'); return

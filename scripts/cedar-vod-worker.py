@@ -22,6 +22,7 @@ def main():
     p.add_argument('--bitrate', type=int, default=4000000)
     p.add_argument('--duration', type=float, default=0)
     p.add_argument('--hls-time', type=float, default=2)
+    p.add_argument('--fmp4-video', action='store_true')
     a = p.parse_args()
     stopping = False
     def stop(*_):
@@ -53,6 +54,8 @@ def main():
         encode = [a.encoder,'--width',str(w),'--height',str(h),'--fps',str(fps),'--bitrate',str(a.bitrate),'--gop',str(2*fps),'--level','41','--frames','0']
         ts = f'setts=pts=N*{rate.denominator}/({rate.numerator}*TB):dts=N*{rate.denominator}/({rate.numerator}*TB):duration={rate.denominator}/({rate.numerator}*TB)'
         mux = common + ['-fflags','+genpts','-thread_queue_size','8','-probesize','32768','-analyzeduration','0','-f','h264','-framerate',str(rate),'-i','pipe:0','-ss',str(max(0,a.start)),'-i',a.source,'-map','0:v:0','-map','1:a:0?','-c:v','copy','-bsf:v',ts,'-c:a','aac','-ac','2','-ar','48000','-b:a','192k'] + limit + ['-avoid_negative_ts','make_zero','-f','hls','-hls_time',str(a.hls_time),'-hls_list_size','0','-hls_playlist_type','event','-hls_segment_type','mpegts','-hls_flags','independent_segments+temp_file','-hls_segment_filename',str(output/'segment_%05d.ts'),str(output/'index.m3u8')]
+        if a.fmp4_video:
+            mux = common + ['-fflags','+genpts','-thread_queue_size','8','-probesize','32768','-analyzeduration','0','-f','h264','-framerate',str(rate),'-i','pipe:0','-map','0:v:0','-an','-c:v','copy','-bsf:v',ts] + limit + ['-f','hls','-hls_time',str(a.hls_time),'-hls_list_size','0','-hls_playlist_type','event','-hls_segment_type','fmp4','-hls_segment_options',f'video_track_timescale={rate.numerator}','-hls_fmp4_init_filename','init.mp4','-hls_flags','independent_segments+temp_file','-hls_segment_filename',str(output/'segment_%05d.m4s'),str(output/'index.m3u8')]
         print(f'Cedar live: {w}x{h} {rate} fps, start={a.start}, bitrate={a.bitrate}',flush=True)
         children = []
         def finish(proc, timeout):
