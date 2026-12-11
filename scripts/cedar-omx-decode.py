@@ -28,6 +28,7 @@ def main():
     p.add_argument('--rate',required=True)
     p.add_argument('--width',type=int,required=True)
     p.add_argument('--height',type=int,required=True)
+    p.add_argument('--inspect',action='store_true',help='Report native timestamps without feeding the encoder')
     a=p.parse_args()
     rate=Fraction(a.rate)
     w,h=a.width,a.height
@@ -82,14 +83,17 @@ def main():
             buf=sample.get_buffer()
             segment=sample.get_segment()
             pts=segment.to_stream_time(Gst.Format.TIME,buf.pts)
-            if pts==Gst.CLOCK_TIME_NONE:
+            if a.inspect:
+                delta = None if previous is None else pts-previous
+                print(f'OMX-TIMING frame={count} raw_pts={buf.pts} stream_pts={pts} delta_ns={delta} duration={buf.duration} segment_start={segment.start} segment_time={segment.time} flags={int(buf.get_flags())}',file=sys.stderr,flush=True)
+            if not a.inspect and pts==Gst.CLOCK_TIME_NONE:
                 raise RuntimeError('Missing decoded timestamp')
             if first is None:
                 first=pts
-                if abs(first-start)>1.5*Gst.SECOND/float(rate):
+                if not a.inspect and abs(first-start)>1.5*Gst.SECOND/float(rate):
                     raise RuntimeError(f'Unexpected seek timestamp {first/Gst.SECOND} vs {a.start}')
-            if previous is not None and abs((pts-previous)-Gst.SECOND/float(rate))>2_000_000:
-                raise RuntimeError('Non-CFR OMX output')
+            if not a.inspect and previous is not None and abs((pts-previous)-Gst.SECOND/float(rate))>2_000_000:
+                raise RuntimeError(f'Non-CFR OMX output at frame {count}: previous={previous}, current={pts}, delta={pts-previous}')
             previous=pts
             caps=sample.get_caps()
             info=GstVideo.VideoInfo.new_from_caps(caps)
@@ -122,8 +126,12 @@ def main():
                 uv=bytearray(w*h//2)
                 uv[0::2]=plane_bytes(u,w//2,h//2)
                 uv[1::2]=plane_bytes(v,w//2,h//2)
-            RAW.write(y)
-            RAW.write(uv)
+            if a.inspect:
+                import zlib
+                print(f'OMX-PICTURE frame={count} crc={zlib.crc32(y):08x}',file=sys.stderr,flush=True)
+            else:
+                RAW.write(y)
+                RAW.write(uv)
             count+=1
         RAW.flush()
         print(f'{decoder}: {count} frames, first={first}, last={previous}',file=sys.stderr,flush=True)
