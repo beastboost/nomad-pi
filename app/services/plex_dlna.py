@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
+import urllib.request
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 from app.routers import plex_provider as plex
@@ -28,7 +29,7 @@ DC="http://purl.org/dc/elements/1.1/"
 UPNP="urn:schemas-upnp-org:metadata-1-0/upnp/"
 GROUP="239.255.255.250"
 MIMES={"mkv":"video/x-matroska","mp4":"video/mp4","mov":"video/quicktime","avi":"video/x-msvideo","mpegts":"video/mp2t","ts":"video/mp2t","webm":"video/webm","mpeg":"video/mpeg"}
-PROTOCOLS=",".join("http-get:*:"+v+":*" for v in sorted(set(MIMES.values())))
+PROTOCOLS=",".join("http-get:*:"+v+":*" for v in sorted(set(MIMES.values())|{"audio/mpeg","audio/flac","audio/mp4","audio/wav","audio/x-wav","audio/ogg","image/jpeg","image/png"}))
 LOG=logging.getLogger(__name__)
 ET.register_namespace("",DIDL)
 ET.register_namespace("dc",DC)
@@ -86,22 +87,65 @@ def folder(root,key,parent,title):
     element(x,DC,"title",title)
     element(x,UPNP,"class","object.container.storageFolder")
 
-def browse(object_id,flag,start,requested,base):
+def local_browse(object_id,flag,start,requested,local_base):
+    # Reuse MiniDLNA's index and HTTP delivery. Only SOAP Browse is relayed.
+    envelope=ET.Element(tag(SOAP,"Envelope"))
+    body=ET.SubElement(envelope,tag(SOAP,"Body"))
+    action=ET.SubElement(body,tag(CD,"Browse"))
+    for k,v in {"ObjectID":object_id,"BrowseFlag":flag,"Filter":"*","StartingIndex":start,
+                "RequestedCount":requested,"SortCriteria":""}.items():
+        ET.SubElement(action,k).text=str(v)
+    req=urllib.request.Request(local_base+"/ctl/ContentDir",data=xml(envelope),
+        headers={"Content-Type":'text/xml; charset="utf-8"',"SOAPAction":'"'+CD+'#Browse"'},method="POST")
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}),plex.NoRedirect()).open(req,timeout=15) as response:
+        raw=response.read(8*1024*1024+1)
+    if len(raw)>8*1024*1024 or b"<!DOCTYPE" in raw.upper():raise ValueError("Invalid MiniDLNA response")
+    values={x.tag.rsplit("}",1)[-1]:x.text or "" for x in ET.fromstring(raw).find(".//"+tag(CD,"BrowseResponse"))}
+    didl=ET.fromstring(values["Result"])
+    origin=urlsplit(local_base)
+    for x in didl:
+        if x.get("id") is not None:x.set("id","local:"+x.get("id"))
+        parent=x.get("parentID")
+        if parent is not None:x.set("parentID","0" if parent=="-1" else "local:"+parent)
+        if x.get("refID") is not None:x.set("refID","local:"+x.get("refID"))
+        for child in x:
+            if child.tag in (tag(DIDL,"res"),tag(UPNP,"albumArtURI")) and child.text:
+                uri=urlsplit(child.text)
+                # MiniDLNA may use its own interface address in generated URLs.
+                # Keep its resource path, but advertise the known LAN origin.
+                if uri.scheme=="http" and uri.path.startswith(("/MediaItems/","/AlbumArt/","/Resized/","/Thumbnails/","/Captions/")):
+                    child.text=urlunsplit((origin.scheme,origin.netloc,uri.path,uri.query,""))
+    values["Result"]=ET.tostring(didl,encoding="unicode")
+    return values
+
+def browse(object_id,flag,start,requested,base,local_base=None):
     root=ET.Element(tag(DIDL,"DIDL-Lite"))
     if flag not in ("BrowseMetadata","BrowseDirectChildren"): raise ValueError("Invalid BrowseFlag")
-    if not re.fullmatch(r"0|(?:lib|item):\d+",object_id): raise ValueError("Invalid ObjectID")
+    if not re.fullmatch(r"0|plex|(?:lib|item):\d+|local:[A-Za-z0-9_$.-]{1,512}",object_id): raise ValueError("Invalid ObjectID")
     count=min(requested or 100,100)
     if start<0 or requested<0: raise ValueError("Invalid index")
-    if object_id=="0":
-        if flag=="BrowseMetadata": folder(root,"0","-1","Nomad · Plex");total=1
+    if object_id.startswith("local:"):
+        if not local_base: raise ValueError("Local backend unavailable")
+        local_id=object_id.split(":",1)[1]
+        if local_id=="0" and flag=="BrowseMetadata":
+            folder(root,"local:0","0","Local media");total=1
+        else:return local_browse(local_id,flag,start,count,local_base)
+    elif object_id=="0":
+        if flag=="BrowseMetadata": folder(root,"0","-1","Nomad Pi");total=1
+        else:
+            folders=([("local:0","Local media")] if local_base else [])+[("plex","Plex")]
+            total=len(folders)
+            for key,title in folders[start:start+count]:folder(root,key,"0",title)
+    elif object_id=="plex":
+        if flag=="BrowseMetadata":folder(root,"plex","0","Plex");total=1
         else:
             libs=section_list();total=len(libs)
-            for l in libs[start:start+count]: folder(root,"lib:"+str(l["key"]),"0",l["title"])
+            for l in libs[start:start+count]:folder(root,"lib:"+str(l["key"]),"plex",l["title"])
     elif object_id.startswith("lib:"):
         key=object_id.split(":")[1]
         lib=next((l for l in section_list() if str(l["key"])==key),None)
         if lib is None: raise ValueError("Unknown library")
-        if flag=="BrowseMetadata": folder(root,object_id,"0",lib["title"]);total=1
+        if flag=="BrowseMetadata": folder(root,object_id,"plex",lib["title"]);total=1
         else:
             d=plex.catalog("/library/sections/"+key+"/all",{"X-Plex-Container-Start":start,"X-Plex-Container-Size":count})
             entries=d.get("Metadata",[]);total=int(d.get("totalSize",start+len(entries)))
@@ -210,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
             ns,name=action.tag[1:].split("}",1)
             args={x.tag.rsplit("}",1)[-1]:x.text or "" for x in action}
             if ns==CD and self.path=="/ContentDirectory/control":
-                if name=="Browse": values=browse(args["ObjectID"],args["BrowseFlag"],int(args.get("StartingIndex",0)),int(args.get("RequestedCount",0)),self.server.base)
+                if name=="Browse": values=browse(args["ObjectID"],args["BrowseFlag"],int(args.get("StartingIndex",0)),int(args.get("RequestedCount",0)),self.server.base,self.server.local_base)
                 elif name=="GetSearchCapabilities":values={"SearchCaps":""}
                 elif name=="GetSortCapabilities":values={"SortCaps":""}
                 elif name=="GetSystemUpdateID":values={"Id":"1"}
@@ -262,7 +306,7 @@ def ssdp(bind,network,base,udn,stop):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bind",required=True);ap.add_argument("--network",required=True);ap.add_argument("--port",type=int,default=8769)
-    ap.add_argument("--name",default="Nomad Pi · Plex");args=ap.parse_args()
+    ap.add_argument("--name",default="Nomad Pi · Unified");ap.add_argument("--local-port",type=int,default=8200);ap.add_argument("--plex-only",action="store_true");args=ap.parse_args()
     ip=ipaddress.IPv4Address(args.bind);net=ipaddress.IPv4Network(args.network,strict=True)
     if not ip.is_private or ip.is_loopback or ip not in net or net.prefixlen<16:ap.error("Use an explicit private LAN interface and subnet (/16 or narrower)")
     plex.config()
@@ -270,6 +314,7 @@ def main():
     stop=threading.Event();udn="uuid:"+str(uuid.uuid5(uuid.NAMESPACE_DNS,socket.gethostname()+":"+str(args.port)+":nomad-plex"))
     with Server((args.bind,args.port),Handler) as server:
         server.base=f"http://{args.bind}:{server.server_port}";server.network=net;server.udn=udn;server.name=args.name
+        server.local_base=None if args.plex_only else f"http://{args.bind}:{args.local_port}"
         def discovery():
             try:ssdp(args.bind,net,server.base,udn,stop)
             except OSError:LOG.exception("SSDP failed; check UDP 1900 and multicast interface")
