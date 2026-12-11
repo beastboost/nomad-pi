@@ -226,6 +226,8 @@ def start_playback(
             and request.audio_track is None and request.subtitle_track is None
             and (request.quality or "auto") in {"auto", "original"}
             and plan.mode != PlaybackMode.DIRECT_PLAY
+            and not (plan.mode == PlaybackMode.TRANSCODE_VIDEO
+                     and "Verified CedarC H.264 hardware encoder available" in plan.reasons)
             and not (_policy and _policy.get("enabled")
                      and not _policy.get("allow_offline_sync", True))):
         from app.routers.playback_offline import get_or_prepare_native_copy

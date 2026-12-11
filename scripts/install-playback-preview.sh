@@ -37,20 +37,26 @@ printf '%s\n' "${files[@]}"
 backup="$HOME/nomad-cedar/preview-backup-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$backup"
 for p in "${files[@]}" app/static/index.html app/static/sw.js; do
-    test -f "$p"
-    mkdir -p "$backup/$(dirname "$p")"
-    cp -p "$p" "$backup/$p"
+    if test -f "$p"; then
+        mkdir -p "$backup/$(dirname "$p")"
+        cp -p "$p" "$backup/$p"
+    fi
 done
 printf '%s\n' "${files[@]}" app/static/index.html app/static/sw.js > "$backup/files.txt"
 sudo -v
 sudo systemctl stop nomad-pi
 rollback() {
     echo "Preview installation failed; restoring $backup"
-    while IFS= read -r p; do cp -p "$backup/$p" "$root/$p"; done < "$backup/files.txt"
+    while IFS= read -r p; do
+        if test -f "$backup/$p"; then cp -p "$backup/$p" "$root/$p"; else rm -f "$root/$p"; fi
+    done < "$backup/files.txt"
     sudo systemctl start nomad-pi || true
 }
 trap rollback ERR
-for p in "${files[@]}"; do cp -p "$stage/$p" "$root/$p"; done
+for p in "${files[@]}"; do
+    mkdir -p "$(dirname "$root/$p")"
+    cp -p "$stage/$p" "$root/$p"
+done
 "$root/venv/bin/python" - "$commit" <<'PY'
 from pathlib import Path
 import re

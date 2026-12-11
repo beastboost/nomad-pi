@@ -181,3 +181,18 @@ def test_hardware_fallback_reaps_previous_process(tmp_path):
     manager._spawn = spawn
     assert manager._try_fallback(job)
     assert job.process is replacement
+
+
+def test_cedar_uses_verified_hardware_without_enabling_global_transcodes(monkeypatch):
+    from app.services.playback import lite_browser_policy as policy
+    from app.services.playback.planner import MediaProbe, ClientCapabilities, PlaybackMode
+    monkeypatch.setenv("NOMAD_LITE_PLAYBACK", "1")
+    monkeypatch.setenv("NOMAD_LIVE_VIDEO_TRANSCODE", "0")
+    monkeypatch.setattr(policy, "cedar_available", lambda: True)
+    source = MediaProbe(container="mkv", video_codec="hevc", audio_codec="aac", width=1918, height=802)
+    caps = ClientCapabilities.from_values(containers=["mp4"], video_codecs=["h264", "hevc"], audio_codecs=["aac"])
+    plan = policy.LiteBrowserPlaybackPlanner().plan(source, caps)
+    assert plan.mode == PlaybackMode.TRANSCODE_VIDEO
+    assert plan.target_video_codec == "h264"
+    monkeypatch.setattr(policy, "cedar_available", lambda: False)
+    assert policy.LiteBrowserPlaybackPlanner().plan(source, caps).mode == PlaybackMode.UNSUPPORTED

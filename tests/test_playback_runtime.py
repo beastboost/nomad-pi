@@ -231,6 +231,7 @@ def test_lite_native_hevc_preparation_does_not_enable_live_transcode(monkeypatch
     from app.services.playback.lite_browser_policy import LiteBrowserPlaybackPlanner
     monkeypatch.setenv("NOMAD_LITE_PLAYBACK", "1")
     monkeypatch.setenv("NOMAD_LIVE_VIDEO_TRANSCODE", "0")
+    monkeypatch.setenv("NOMAD_CEDAR_LIVE", "0")
     source = MediaProbe(container="mkv", video_codec="hevc", video_profile="Main", audio_codec="aac",
                         pixel_format="yuv420p", width=1918, height=802, duration=6272)
     monkeypatch.setattr(core, "_resolve_and_probe", lambda path: (str(tmp_path / "movie.mkv"), source))

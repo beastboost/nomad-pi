@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import os
+import signal
 import shutil
 import subprocess
 import threading
@@ -21,6 +22,7 @@ from .encoders import (
     video_encoder_candidates,
 )
 from .gstreamer_a733 import a733_backend_allowed, build_a733_hls_command
+from .cedar_a733 import CEDAR_NAME, cedar_backend_allowed, build_cedar_command
 from .planner import PlaybackMode
 
 
@@ -51,7 +53,7 @@ AUDIO_ENCODERS = {
 
 
 def _hardware_backend(name: Optional[str]) -> bool:
-    return bool(name and (is_hardware_encoder(name) or name == "gst:omxh264videoenc"))
+    return bool(name and (is_hardware_encoder(name) or name in {"gst:omxh264videoenc", CEDAR_NAME}))
 
 
 def fit_dimensions(
@@ -352,6 +354,7 @@ class HLSManager:
                 stdout=subprocess.DEVNULL,
                 stderr=log_handle,
                 close_fds=True,
+                start_new_session=True,
             )
         finally:
             log_handle.close()
@@ -407,7 +410,16 @@ class HLSManager:
 
             playback_mode = PlaybackMode(mode)
             encoder_candidates: list[Optional[str]] = [None]
-            if playback_mode == PlaybackMode.TRANSCODE_VIDEO:
+            use_cedar = (
+                playback_mode == PlaybackMode.TRANSCODE_VIDEO
+                and cedar_backend_allowed(
+                    source_codec=source_video_codec, source_width=source_width, source_height=source_height,
+                    target_codec=target_video_codec, target_audio=target_audio_codec,
+                    audio_stream_index=audio_stream_index, subtitle_stream_index=subtitle_stream_index,
+                    source_path=source_path,
+                )
+            )
+            if playback_mode == PlaybackMode.TRANSCODE_VIDEO and not use_cedar:
                 encoder_candidates = list(video_encoder_candidates(target_video_codec))
                 if not encoder_candidates:
                     raise HLSJobError(
@@ -435,6 +447,7 @@ class HLSManager:
 
             use_a733_gst = (
                 playback_mode == PlaybackMode.TRANSCODE_VIDEO
+                and not use_cedar
                 and a733_backend_allowed(
                     target_video_codec=target_video_codec,
                     audio_stream_index=audio_stream_index,
@@ -443,7 +456,29 @@ class HLSManager:
             )
 
             fallback_cmd = None
-            if use_a733_gst:
+            if use_cedar:
+                primary_encoder = CEDAR_NAME
+                # Prefer a bounded software fallback over an unverified OMX encoder.
+                # On low-memory hardware this may be slower than realtime.
+                fallback_encoder = None if os.environ.get("NOMAD_HW_ACCEL") == "force" else "libx264"
+                cmd = build_cedar_command(
+                    source_path=source_path, output_dir=directory, start_position=start_position,
+                    max_width=max_width, max_height=max_height, max_bitrate=max_bitrate,
+                )
+                if fallback_encoder:
+                    limited = dict(common)
+                    limited.update(max_width=min(1280, max_width or 1280),
+                                   max_height=min(720, max_height or 720),
+                                   max_bitrate=min(2000000, max_bitrate or 2000000))
+                    fallback_cmd = build_hls_command(**limited, video_encoder_override=fallback_encoder)
+                    # Bounded decoder and encoder threads; use a fast preset.
+                    fallback_cmd[1:1] = ["-filter_threads", "1", "-threads", "2"]
+                    if "-preset" in fallback_cmd:
+                        fallback_cmd[fallback_cmd.index("-preset")+1] = "ultrafast"
+                    if "-c:v" in fallback_cmd:
+                        idx = fallback_cmd.index("-c:v") + 2
+                        fallback_cmd[idx:idx] = ["-threads", "2"]
+            elif use_a733_gst:
                 dims = fit_dimensions(source_width, source_height, max_width, max_height)
                 primary_encoder = "gst:omxh264videoenc"
                 # Do not fall back to an unvalidated generic V4L2 wrapper after
@@ -509,10 +544,14 @@ class HLSManager:
             return
         process.terminate()
         try:
-            process.wait(timeout=5)
+            process.wait(timeout=20)
         except subprocess.TimeoutExpired:
-            process.kill()
-            # Reap before clearing files or launching a replacement.
+            # Spawned jobs own their process group. Last-resort cleanup of
+            # descendants only after the worker's graceful drain deadline.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             process.wait(timeout=5)
 
     def _try_fallback(self, job: HLSJob) -> bool:
