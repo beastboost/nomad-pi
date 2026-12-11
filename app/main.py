@@ -204,6 +204,8 @@ def _run_startup_tasks():
 
     # Start scheduler
     scheduler.add_job(cleanup_old_uploads, 'interval', hours=12)
+    scheduler.add_job(playback.reap_cedar_sessions, 'interval', seconds=10,
+                      id='cedar_session_reaper', max_instances=1, coalesce=True, replace_existing=True)
     scheduler.start()
     logger.info("Background scheduler started")
 
@@ -274,8 +276,12 @@ def _run_startup_tasks():
 @asynccontextmanager
 async def lifespan(app):
     _run_startup_tasks()
-    yield
-    ingest.stop_ingest_service()
+    try:
+        yield
+    finally:
+        scheduler.shutdown(wait=True)
+        playback.reap_cedar_sessions(shutdown=True)
+        ingest.stop_ingest_service()
 
 
 app = FastAPI(title="Nomad Pi", lifespan=lifespan)

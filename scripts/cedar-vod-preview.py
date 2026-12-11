@@ -74,7 +74,11 @@ def main():
     p.add_argument('--height', type=int, default=1080)
     p.add_argument('--bitrate', type=int, default=4000000)
     p.add_argument('--fmp4', action='store_true', help='Continuous-clock video and separate AAC audio prototype')
+    p.add_argument('--decoder', choices=['software','omx'], default='software')
+    p.add_argument('--decode-helper', default='')
     a = p.parse_args()
+    if a.decoder == 'omx' and (not a.fmp4 or not Path(a.decode_helper).is_file()):
+        p.error('OMX preview requires --fmp4 and --decode-helper')
     ext = 'm4s' if a.fmp4 else 'ts'
     source = str(Path(a.source).resolve())
     probe = json.loads(sp.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=avg_frame_rate:format=duration','-of','json',source], timeout=15))
@@ -132,6 +136,9 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
         last_requested = None
         last_request_time = 0.0
         completed = set()
+        # Cache returned rebased fragments independently of a cancelled batch.
+        served = root/'served'
+        served.mkdir()
 
         def finish_active(cancel=False):
             nonlocal active
@@ -177,6 +184,8 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
             cmd = [sys.executable,a.worker,'--source',source,'--output',str(directory),'--encoder',a.encoder,'--lock',a.lock,'--start',str(float(start)),'--duration',str(float(length)),'--hls-time','2','--width',str(a.width),'--height',str(a.height),'--bitrate',str(a.bitrate)]
             if a.fmp4:
                 cmd.append('--fmp4-video')
+            if a.decoder == 'omx':
+                cmd += ['--decoder','omx','--decode-helper',a.decode_helper]
             t = time.monotonic()
             with open(directory/'worker.log','w') as log:
                 proc = sp.Popen(cmd,stdout=log,stderr=log)
@@ -192,16 +201,39 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                         finish_active()
                     if active or last_requested is None or time.monotonic()-last_request_time > 20:
                         continue
-                    base = last_requested // a.batch * a.batch
-                    # Produce at most two future batches. No full-movie encode.
-                    for next_base in (base,base+a.batch,base+2*a.batch):
-                        if next_base < count and next_base not in completed:
-                            launch(next_base)
-                            break
+                    if a.fmp4:
+                        # Find the first hole ahead of the latest requested fragment.
+                        # Begin exactly there, not at an earlier batch boundary.
+                        for n in range(last_requested, min(count,last_requested+3*a.batch)):
+                            if locate(n) is None:
+                                launch(n)
+                                break
+                    else:
+                        base = last_requested // a.batch * a.batch
+                        for next_base in (base,base+a.batch,base+2*a.batch):
+                            if next_base < count and next_base not in completed:
+                                launch(next_base)
+                                break
                 except Exception as exc:
                     print(f'Prefetch: {exc}',flush=True)
                 finally:
                     lock.release()
+
+        def locate(n):
+            # Called with lock held. Prefer already published fragments.
+            if (served/f'{n}.m4s').is_file():
+                return served, 0
+            for directory in sorted(root.glob('batch-*'),key=lambda d:d.stat().st_mtime,reverse=True):
+                base = int(directory.name.split('-')[-1])
+                if not base <= n < base+a.batch:
+                    continue
+                name = f'segment_{n-base:05d}.{ext}'
+                try:
+                    if (directory/name).is_file() and name in (directory/'index.m3u8').read_text().splitlines():
+                        return directory, base
+                except OSError:
+                    pass
+            return None
 
         def segment(n):
             nonlocal active,last_requested,last_request_time,video_init
@@ -210,8 +242,20 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                     raise RuntimeError('Preview stopping')
                 t = time.monotonic()
                 last_requested,last_request_time = n,t
-                base = n // a.batch * a.batch
-                directory = root / f'batch-{base}'
+                if a.fmp4:
+                    cached = served/f'{n}.m4s'
+                    if cached.is_file():
+                        cached.touch()
+                        return cached.read_bytes()
+                    found = locate(n)
+                    if found:
+                        directory,base = found
+                    else:
+                        base = active[3] if active and active[3] <= n < active[3]+a.batch else n
+                        directory = root/f'batch-{base}'
+                else:
+                    base = n // a.batch * a.batch
+                    directory = root / f'batch-{base}'
                 name = f'segment_{n-base:05d}.{ext}'
                 output = directory / name
                 def ready():
@@ -257,6 +301,10 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
                     elif video_init != init:
                         raise RuntimeError('Encoder initialization changed between batches')
                     data = rebase_fragment(data,n,base,round(rate)*2,rate)
+                    cached = served/f'{n}.m4s'
+                    cached.write_bytes(data)
+                    for old in sorted(served.glob('*.m4s'),key=lambda x:x.stat().st_mtime)[:-48]:
+                        old.unlink()
                 return data
 
         def init_segment():

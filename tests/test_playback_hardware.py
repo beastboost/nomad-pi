@@ -196,3 +196,23 @@ def test_cedar_uses_verified_hardware_without_enabling_global_transcodes(monkeyp
     assert plan.target_video_codec == "h264"
     monkeypatch.setattr(policy, "cedar_available", lambda: False)
     assert policy.LiteBrowserPlaybackPlanner().plan(source, caps).mode == PlaybackMode.UNSUPPORTED
+
+def test_verified_cedar_does_not_override_compatible_mp4(monkeypatch):
+    from app.services.playback import lite_browser_policy as policy
+    from app.services.playback.planner import MediaProbe, ClientCapabilities, PlaybackMode
+    monkeypatch.setattr(policy, "cedar_available", lambda: True)
+    source = MediaProbe(container="mp4", video_codec="h264", audio_codec="aac",
+                        width=1920, height=800, pixel_format="yuv420p", video_profile="High")
+    caps = ClientCapabilities.from_values(containers=["mp4"], video_codecs=["h264"], audio_codecs=["aac"])
+    assert policy.LiteBrowserPlaybackPlanner().plan(source, caps).mode == PlaybackMode.DIRECT_PLAY
+
+
+def test_idle_cedar_session_expiration_is_conditional(tmp_path):
+    from app.services.playback.store import PlaybackSessionStore
+    from datetime import datetime, timedelta, timezone
+    store = PlaybackSessionStore(db_path=str(tmp_path/"sessions.db"))
+    session = store.create(user_id=1,path="/movie.mkv",mode="transcode_video")
+    now = datetime.now(timezone.utc)
+    assert not store.expire_if_idle(session.id,(now-timedelta(seconds=90)).isoformat())
+    assert store.expire_if_idle(session.id,(now+timedelta(seconds=1)).isoformat())
+    assert store.update(session.id,state="playing").state == "stopped"

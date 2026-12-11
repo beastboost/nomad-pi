@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import mimetypes
+import logging
+from datetime import datetime, timedelta, timezone
 import os
 import re
 from pathlib import Path
@@ -152,6 +154,31 @@ def _playback_urls(session: PlaybackSession, ticket: str) -> dict:
     }
 
 
+def is_cedar_session(session):
+    return bool(session and "Verified CedarC H.264 hardware encoder available"
+                in (session.metadata or {}).get("reasons", []))
+
+
+def reap_cedar_sessions(*, shutdown=False, idle_seconds=90):
+    """Reap only the experimental Cedar jobs, not unrelated playback."""
+    cutoff = (datetime.now(timezone.utc)-timedelta(seconds=idle_seconds)).isoformat()
+    with hls_manager._lock:
+        ids = [sid for sid, job in hls_manager._jobs.items()
+               if job.encoder == "cedar:h264"]
+    for sid in ids:
+        try:
+            session = session_store.get(sid)
+            if shutdown or session is None or session.state in {"stopped", "failed"}:
+                if session is not None and shutdown:
+                    session_store.update(sid, state="stopped")
+            elif not session_store.expire_if_idle(sid, cutoff):
+                continue
+            hls_manager.stop(sid, remove_cache=True)
+            logging.getLogger(__name__).info("Released Cedar playback session %s", sid)
+        except Exception:
+            logging.getLogger(__name__).exception("Cedar session cleanup failed: %s", sid)
+
+
 def _require_ticket_session(session_id: str, ticket: str) -> PlaybackSession:
     if not ticket:
         raise HTTPException(status_code=401, detail="Stream ticket required")
@@ -164,7 +191,12 @@ def _require_ticket_session(session_id: str, ticket: str) -> PlaybackSession:
         raise HTTPException(status_code=404, detail="Playback session not found")
     if session.state in {"stopped", "failed"}:
         raise HTTPException(status_code=410, detail="Playback session has ended")
-    updated = session_store.update(session.id, user_id=session.user_id, touch=True)
+    # Media retries may continue after the browser closes. Only control
+    # heartbeats renew the Cedar lease; ordinary media GETs cannot keep it alive.
+    if is_cedar_session(session):
+        updated = session_store.get(session.id, user_id=session.user_id)
+    else:
+        updated = session_store.update(session.id, user_id=session.user_id, touch=True)
     if not updated or updated.state in {"stopped", "failed"}:
         raise HTTPException(status_code=410, detail="Playback session has ended")
     return updated
@@ -264,6 +296,9 @@ def start_playback(
             "reasons": list(plan.reasons),
         })
 
+    # Recover expired converter capacity before admitting a new video job.
+    if plan.mode == PlaybackMode.TRANSCODE_VIDEO:
+        reap_cedar_sessions()
     session = session_store.create(
         user_id=user_id,
         path=request.path,
@@ -284,6 +319,9 @@ def start_playback(
             session_store.update(session.id, user_id=user_id, state="preparing")
             _ensure_hls(session, fs_path=fs_path)
             session = session_store.update(session.id, user_id=user_id, state="ready") or session
+            if session.state in {"stopped", "failed"}:
+                hls_manager.stop(session.id, remove_cache=True)
+                raise HLSJobError("Playback session ended during preparation")
     except HLSJobError as exc:
         session_store.update(session.id, user_id=user_id, state="failed")
         hls_manager.stop(session.id, remove_cache=True)

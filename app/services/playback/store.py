@@ -269,6 +269,21 @@ class PlaybackSessionStore:
             conn.close()
         return self.get(session_id, user_id=user_id)
 
+    def expire_if_idle(self, session_id: str, cutoff: str) -> bool:
+        """Atomically retire an idle session; do not race a fresh heartbeat."""
+        self.ensure_schema()
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE playback_sessions SET state='stopped', updated_at=? "
+                "WHERE id=? AND last_seen < ? AND state NOT IN ('stopped','failed')",
+                (_utcnow(), session_id, cutoff),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
     def delete(self, session_id: str, user_id: Optional[int] = None) -> bool:
         self.ensure_schema()
         conn = self._connect()

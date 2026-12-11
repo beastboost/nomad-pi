@@ -23,6 +23,8 @@ def main():
     p.add_argument('--duration', type=float, default=0)
     p.add_argument('--hls-time', type=float, default=2)
     p.add_argument('--fmp4-video', action='store_true')
+    p.add_argument('--decoder', choices=['software','omx'], default='software')
+    p.add_argument('--decode-helper', default='')
     a = p.parse_args()
     stopping = False
     def stop(*_):
@@ -32,7 +34,7 @@ def main():
     signal.signal(signal.SIGINT, stop)
     with open(a.lock, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        probe = json.loads(sp.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height,avg_frame_rate','-of','json',a.source],timeout=15))['streams'][0]
+        probe = json.loads(sp.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height,avg_frame_rate,codec_name,pix_fmt','-of','json',a.source],timeout=15))['streams'][0]
         rate = Fraction(probe['avg_frame_rate'])
         if not 1 <= rate <= 60:
             raise ValueError('Unsupported frame rate')
@@ -51,6 +53,21 @@ def main():
         common = ['ffmpeg','-hide_banner','-loglevel','warning','-nostdin','-y']
         limit = ['-t',str(a.duration)] if a.duration > 0 else []
         decode = common + ['-threads','3','-ss',str(max(0,a.start)),'-i',a.source,'-map','0:v:0','-an','-sn','-dn','-filter_threads','1','-vf',vf] + limit + ['-c:v','rawvideo','-threads','1','-f','rawvideo','pipe:1']
+        hardware_decode = None
+        if a.decoder == 'omx':
+            if not a.fmp4_video or a.duration <= 0 or probe.get('pix_fmt') != 'yuv420p':
+                raise ValueError('OMX preview requires bounded 8-bit fMP4 video')
+            if not Path(a.decode_helper).is_file():
+                raise ValueError('Missing OMX decode helper')
+            frames = round(a.duration*rate)
+            hardware_decode = ['/usr/bin/python3',a.decode_helper,
+                '--source',a.source,'--codec',probe['codec_name'],
+                '--start',str(a.start),'--frames',str(frames),'--rate',str(rate),
+                '--width',str(w0),'--height',str(h0)]
+            decode = common + ['-f','rawvideo','-pixel_format','nv12',
+                '-video_size',f'{w0}x{h0}','-framerate',str(rate),'-i','pipe:0',
+                '-filter_threads','1','-vf',vf,'-c:v','rawvideo','-threads','1',
+                '-f','rawvideo','pipe:1']
         encode = [a.encoder,'--width',str(w),'--height',str(h),'--fps',str(fps),'--bitrate',str(a.bitrate),'--gop',str(2*fps),'--level','41','--frames','0']
         ts = f'setts=pts=N*{rate.denominator}/({rate.numerator}*TB):dts=N*{rate.denominator}/({rate.numerator}*TB):duration={rate.denominator}/({rate.numerator}*TB)'
         mux = common + ['-fflags','+genpts','-thread_queue_size','8','-probesize','32768','-analyzeduration','0','-f','h264','-framerate',str(rate),'-i','pipe:0','-ss',str(max(0,a.start)),'-i',a.source,'-map','0:v:0','-map','1:a:0?','-c:v','copy','-bsf:v',ts,'-c:a','aac','-ac','2','-ar','48000','-b:a','192k'] + limit + ['-avoid_negative_ts','make_zero','-f','hls','-hls_time',str(a.hls_time),'-hls_list_size','0','-hls_playlist_type','event','-hls_segment_type','mpegts','-hls_flags','independent_segments+temp_file','-hls_segment_filename',str(output/'segment_%05d.ts'),str(output/'index.m3u8')]
@@ -68,7 +85,14 @@ def main():
         try:
             if stopping:
                 return 0
-            d = sp.Popen(decode,stdout=sp.PIPE); children.append(d)
+            upstream = None
+            if hardware_decode:
+                upstream = sp.Popen(hardware_decode,stdout=sp.PIPE)
+                children.append(upstream)
+            d = sp.Popen(decode,stdin=upstream.stdout if upstream else None,stdout=sp.PIPE)
+            children.append(d)
+            if upstream:
+                upstream.stdout.close()
             e = sp.Popen(encode,stdin=d.stdout,stdout=sp.PIPE); children.append(e); d.stdout.close()
             m = sp.Popen(mux,stdin=e.stdout); children.append(m); e.stdout.close()
             while not stopping:
@@ -85,10 +109,10 @@ def main():
             if children:
                 if children[0].poll() is None: children[0].terminate()
                 finish(children[0],2)
-            if len(children)>1: finish(children[1],5)
-            if len(children)>2:
-                if children[2].poll() is None: children[2].terminate()
-                finish(children[2],2)
+            # Drain the remaining stages in pipe order, including the optional
+            # raw-frame conversion stage. Do not kill a healthy encoder first.
+            for child in children[1:]:
+                finish(child,5)
 
 
 if __name__ == '__main__':
