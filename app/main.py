@@ -206,6 +206,8 @@ def _run_startup_tasks():
     scheduler.add_job(cleanup_old_uploads, 'interval', hours=12)
     scheduler.add_job(playback.reap_cedar_sessions, 'interval', seconds=10,
                       id='cedar_session_reaper', max_instances=1, coalesce=True, replace_existing=True)
+    from app.routers import plex_provider
+    scheduler.add_job(plex_provider._prune,'interval',seconds=30,id='plex_session_reaper',max_instances=1,coalesce=True,replace_existing=True)
     scheduler.start()
     logger.info("Background scheduler started")
 
@@ -281,6 +283,7 @@ async def lifespan(app):
     finally:
         scheduler.shutdown(wait=True)
         playback.reap_cedar_sessions(shutdown=True)
+        plex_provider.shutdown_transcodes()
         ingest.stop_ingest_service()
 
 

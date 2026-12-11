@@ -1,5 +1,8 @@
 """Read-only Plex library preview. Media remains upstream; no local media cache."""
 import json
+import os
+import tempfile
+from typing import Literal
 import logging
 import secrets
 import threading
@@ -80,7 +83,8 @@ def item(x):
     return {"id":key,"title":x.get("title","Untitled"),"type":x.get("type",""),
             "year":x.get("year"),"duration":x.get("duration",0),"summary":x.get("summary",""),
             "index":x.get("index"),"thumb":thumb,
-            "resume":x.get("viewOffset",0)}
+            "resume":x.get("viewOffset",0),"watched":bool(x.get("viewCount",0)),
+            "series":x.get("grandparentTitle"),"season":x.get("parentIndex")}
 
 def page(path,start,size):
     d=catalog(path,{"X-Plex-Container-Start":start,"X-Plex-Container-Size":size})
@@ -121,7 +125,8 @@ def detail(sid:int,_=Depends(permitted)):
             continue
         result["versions"].append({"index":i,"container":media.get("container"),
             "video":media.get("videoCodec"),"audio":media.get("audioCodec"),
-            "resolution":media.get("videoResolution"),"bitrate":media.get("bitrate")})
+            "resolution":media.get("videoResolution"),"bitrate":media.get("bitrate"),
+            "width":media.get("width"),"height":media.get("height")})
     return result
 
 @router.get("/art/{sid}")
@@ -187,7 +192,7 @@ def _stop_remote(sid):
 def _prune():
     with _guard:
         now=time.monotonic()
-        expired=[s for s,v in _sessions.items() if now-v["seen"]>180]
+        expired=[s for s,v in _sessions.items() if now-v["seen"]>300]
         for s in expired:
             _sessions.pop(s,None)
     for s in expired:
@@ -254,7 +259,7 @@ def start_transcode(item_id:int,body:StartTranscode,admin=Depends(permitted)):
             "X-Plex-Client-Profile-Extra":"add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)",
             "directPlay":0,"directStream":0,"directStreamAudio":0,"hasMDE":1,
             "location":"lan","offset":0,"fastSeek":1,"videoQuality":100,
-            "videoResolution":"1280x720" if body.quality==2000 else "1920x1080",
+            "videoResolution":"1280x720" if body.quality<=4000 else "1920x1080",
             "maxVideoBitrate":body.quality,"autoAdjustQuality":0,
             "subtitles":"none","subtitleStreamID":0,"audioBoost":100}
     with _guard:
@@ -316,3 +321,100 @@ def stop_transcode(sid:str,admin=Depends(permitted)):
         _sessions.pop(sid)
     _stop_remote(sid)
     return {"stopped":True}
+
+
+class Connection(BaseModel):
+    url:str
+    token:str=""
+
+@router.get("/connection")
+def connection(_=Depends(permitted)):
+    try:
+        url,_token=config()
+        return {"configured":True,"url":url}
+    except HTTPException:
+        return {"configured":False,"url":""}
+
+@router.put("/connection")
+def set_connection(body:Connection,_=Depends(permitted)):
+    url=body.url.strip().rstrip("/")
+    try:
+        parsed=urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http","https") or not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            raise ValueError()
+        if parsed.port is not None and not 1<=parsed.port<=65535:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(400,"Enter an HTTP(S) Plex server origin, including port if needed")
+    token=body.token.strip()
+    if not token:
+        try:
+            old,token=config()
+        except HTTPException:
+            raise HTTPException(400,"Plex token required")
+        if old!=url:
+            raise HTTPException(400,"Enter the token again when changing server address")
+    # Validate the candidate before writing the existing working configuration.
+    req=urllib.request.Request(url+"/library/sections",headers={"Accept":"application/json","X-Plex-Token":token})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=12) as response:
+            raw=response.read(4*1024*1024+1)
+            if len(raw)>4*1024*1024 or "MediaContainer" not in json.loads(raw):
+                raise ValueError()
+    except (OSError,ValueError):
+        raise HTTPException(502,"Cannot authenticate to that Plex server; existing connection retained") from None
+    with _guard:
+        if _sessions:
+            raise HTTPException(409,"Close active Plex streams before changing connection")
+        CONFIG.parent.mkdir(parents=True,exist_ok=True)
+        fd,tmp=tempfile.mkstemp(prefix=".plex-",dir=CONFIG.parent)
+        try:
+            with os.fdopen(fd,"w") as file:
+                json.dump({"url":url,"token":token},file)
+            os.replace(tmp,CONFIG)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    return {"configured":True,"url":url}
+
+@router.get("/continue")
+def continue_watching(_=Depends(permitted)):
+    try:
+        d=catalog("/hubs/continueWatching/items",{"X-Plex-Container-Start":0,"X-Plex-Container-Size":24})
+    except HTTPException:
+        d=catalog("/library/onDeck",{"X-Plex-Container-Start":0,"X-Plex-Container-Size":24})
+    entries=d.get("Metadata",[])
+    if not entries:
+        entries=[x for hub in d.get("Hub",[]) for x in hub.get("Metadata",[])]
+    return {"items":[y for x in entries if x.get("type") in ("movie","episode") and (y:=item(x))][:24]}
+
+class Progress(BaseModel):
+    time:int
+    state:Literal["playing","paused","stopped"]
+    client:str
+
+@router.post("/items/{sid}/progress")
+def progress(sid:int,body:Progress,admin=Depends(permitted)):
+    if not re.fullmatch(r"[a-f0-9]{32}",body.client):
+        raise HTTPException(400,"Invalid playback client")
+    d=detail(sid,admin)
+    duration=int(d.get("duration") or 0)
+    if duration<=0 or not 0<=body.time<=duration+5000:
+        raise HTTPException(400,"Invalid playback position")
+    position=min(body.time,duration)
+    params={"ratingKey":sid,"key":f"/library/metadata/{sid}","identifier":"com.plexapp.plugins.library",
+            "time":position,"duration":duration,"state":body.state}
+    with upstream("/:/timeline",params,client_id=body.client) as r:
+        r.read(8192)
+    return {"saved":True}
+
+@router.post("/hls/{sid}/heartbeat")
+def transcode_heartbeat(sid:str,admin=Depends(permitted)):
+    _session(sid,admin)
+    return {"active":True}
+
+def shutdown_transcodes():
+    with _guard:
+        ids=list(_sessions)
+        _sessions.clear()
+    for sid in ids:
+        _stop_remote(sid)
