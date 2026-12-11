@@ -29,11 +29,21 @@ def main():
     p.add_argument('--width',type=int,required=True)
     p.add_argument('--height',type=int,required=True)
     p.add_argument('--inspect',action='store_true',help='Report native timestamps without feeding the encoder')
+    p.add_argument('--pad-height',type=int,default=0,help='Add limited-range black rows to packed NV12')
     a=p.parse_args()
     rate=Fraction(a.rate)
     w,h=a.width,a.height
     if w%2 or h%2 or a.frames<1 or not 1<=rate<=30:
         raise ValueError('Unsupported decode request')
+    out_h=a.pad_height or h
+    if out_h<h or out_h-h>15 or out_h%2:
+        raise ValueError('Unsupported direct padding')
+    top=((out_h-h)//2)//2*2
+    bottom=out_h-h-top
+    y_top=bytes([16])*(w*top)
+    y_bottom=bytes([16])*(w*bottom)
+    uv_top=bytes([128])*(w*(top//2))
+    uv_bottom=bytes([128])*(w*(bottom//2))
     Gst.init(None)
     demux='matroskademux' if Path(a.source).suffix.lower() in ('.mkv','.webm') else 'qtdemux'
     parser,decoder,caps=('h264parse','omxh264dec','video/x-h264') if a.codec=='h264' else ('h265parse','omxhevcvideodec','video/x-h265')
@@ -140,8 +150,12 @@ def main():
                 import zlib
                 print(f'OMX-PICTURE frame={count} crc={zlib.crc32(y):08x}',file=sys.stderr,flush=True)
             else:
+                if top: RAW.write(y_top)
                 RAW.write(y)
+                if bottom: RAW.write(y_bottom)
+                if top: RAW.write(uv_top)
                 RAW.write(uv)
+                if bottom: RAW.write(uv_bottom)
             count+=1
         RAW.flush()
         print(f'{decoder}: {count} frames, first={first}, last={previous}',file=sys.stderr,flush=True)

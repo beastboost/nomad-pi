@@ -74,10 +74,10 @@ def main():
     p.add_argument('--height', type=int, default=1080)
     p.add_argument('--bitrate', type=int, default=4000000)
     p.add_argument('--fmp4', action='store_true', help='Continuous-clock video and separate AAC audio prototype')
-    p.add_argument('--decoder', choices=['software','omx'], default='software')
+    p.add_argument('--decoder', choices=['software','omx','omx-direct'], default='software')
     p.add_argument('--decode-helper', default='')
     a = p.parse_args()
-    if a.decoder == 'omx' and (not a.fmp4 or not Path(a.decode_helper).is_file()):
+    if a.decoder in ('omx','omx-direct') and (not a.fmp4 or not Path(a.decode_helper).is_file()):
         p.error('OMX preview requires --fmp4 and --decode-helper')
     ext = 'm4s' if a.fmp4 else 'ts'
     source = str(Path(a.source).resolve())
@@ -184,8 +184,8 @@ setInterval(()=>{let ahead=0;for(let i=0;i<v.buffered.length;i++)if(v.buffered.s
             cmd = [sys.executable,a.worker,'--source',source,'--output',str(directory),'--encoder',a.encoder,'--lock',a.lock,'--start',str(float(start)),'--duration',str(float(length)),'--hls-time','2','--width',str(a.width),'--height',str(a.height),'--bitrate',str(a.bitrate)]
             if a.fmp4:
                 cmd.append('--fmp4-video')
-            if a.decoder == 'omx':
-                cmd += ['--decoder','omx','--decode-helper',a.decode_helper]
+            if a.decoder in ('omx','omx-direct'):
+                cmd += ['--decoder',a.decoder,'--decode-helper',a.decode_helper]
             t = time.monotonic()
             with open(directory/'worker.log','w') as log:
                 proc = sp.Popen(cmd,stdout=log,stderr=log)
