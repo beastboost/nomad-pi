@@ -253,6 +253,8 @@ class PlaybackSessionStore:
 
         where = "id = ?"
         values.append(session_id)
+        if state != "stopped":
+            where += " AND state NOT IN ('stopped', 'failed')"
         if user_id is not None:
             where += " AND user_id = ?"
             values.append(int(user_id))

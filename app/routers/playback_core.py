@@ -162,10 +162,12 @@ def _require_ticket_session(session_id: str, ticket: str) -> PlaybackSession:
     session = session_store.get(session_id, user_id=int(payload["uid"]))
     if not session:
         raise HTTPException(status_code=404, detail="Playback session not found")
-    if session.state == "stopped":
-        raise HTTPException(status_code=410, detail="Playback session has stopped")
-    session_store.update(session.id, user_id=session.user_id, touch=True)
-    return session
+    if session.state in {"stopped", "failed"}:
+        raise HTTPException(status_code=410, detail="Playback session has ended")
+    updated = session_store.update(session.id, user_id=session.user_id, touch=True)
+    if not updated or updated.state in {"stopped", "failed"}:
+        raise HTTPException(status_code=410, detail="Playback session has ended")
+    return updated
 
 
 def _ensure_hls(session: PlaybackSession, fs_path: Optional[str] = None) -> Path:
@@ -284,6 +286,7 @@ def start_playback(
             session = session_store.update(session.id, user_id=user_id, state="ready") or session
     except HLSJobError as exc:
         session_store.update(session.id, user_id=user_id, state="failed")
+        hls_manager.stop(session.id, remove_cache=True)
         raise HTTPException(status_code=503, detail=f"Playback preparation failed: {exc}")
 
     ticket = ticket_signer.issue(session_id=session.id, user_id=user_id)
@@ -323,6 +326,8 @@ def playback_heartbeat(
     session = session_store.get(session_id, user_id=user_id)
     if not session:
         raise HTTPException(status_code=404, detail="Playback session not found")
+    if session.state in {"stopped", "failed"}:
+        raise HTTPException(status_code=410, detail="Playback session has ended")
     updated = session_store.update(
         session_id,
         user_id=user_id,
@@ -331,6 +336,10 @@ def playback_heartbeat(
         duration=request.duration,
         touch=True,
     )
+    if updated and updated.state in {"stopped", "failed"}:
+        if request.state in {"stopped", "failed"}:
+            hls_manager.stop(session_id, remove_cache=True)
+        raise HTTPException(status_code=410, detail="Playback session has ended")
     ticket = ticket_signer.issue(session_id=session_id, user_id=user_id)
     return {
         "session": updated.to_dict() if updated else session.to_dict(),
@@ -352,7 +361,7 @@ def seek_playback_session(
     long transcode from the beginning on low-power SBCs.
     """
     session = session_store.get(session_id, user_id=user_id)
-    if not session or session.state == "stopped":
+    if not session or session.state in {"stopped", "failed"}:
         raise HTTPException(status_code=404, detail="Active playback session not found")
 
     target = float(request.position)
@@ -365,14 +374,20 @@ def seek_playback_session(
         updated = session_store.update(
             session_id, user_id=user_id, position=target, state="preparing"
         ) or session
+        if updated.state in {"stopped", "failed"}:
+            raise HTTPException(status_code=410, detail="Playback session has ended")
         try:
             _ensure_hls(updated)
         except HLSJobError as exc:
             session_store.update(session_id, user_id=user_id, state="failed")
+            hls_manager.stop(session_id, remove_cache=True)
             raise HTTPException(status_code=503, detail=f"Seek failed: {exc}")
         updated = session_store.update(
             session_id, user_id=user_id, state="ready"
         ) or updated
+        if updated.state in {"stopped", "failed"}:
+            hls_manager.stop(session_id, remove_cache=True)
+            raise HTTPException(status_code=410, detail="Playback session has ended")
 
     ticket = ticket_signer.issue(session_id=session_id, user_id=user_id)
     return {
@@ -399,8 +414,8 @@ def stop_playback_session(session_id: str, user_id: int = Depends(get_current_us
     session = session_store.get(session_id, user_id=user_id)
     if not session:
         raise HTTPException(status_code=404, detail="Playback session not found")
-    hls_manager.stop(session_id, remove_cache=True)
     updated = session_store.update(session_id, user_id=user_id, state="stopped")
+    hls_manager.stop(session_id, remove_cache=True)
     return {"status": "stopped", "session": updated.to_dict() if updated else session.to_dict()}
 
 
@@ -508,13 +523,24 @@ def _ticketed_playlist(content: str, ticket: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _existing_hls_playlist(session):
+    # Cedar workers belong to the start/seek control path only.
+    # Late media requests cannot resurrect them.
+    if "Verified CedarC H.264 hardware encoder available" in (session.metadata or {}).get("reasons", []):
+        path = hls_manager.playlist_path(session.id)
+        if not path.is_file():
+            raise HLSJobError("Transcoded playlist unavailable; reopen playback")
+        return path
+    return _ensure_hls(session)
+
+
 @router.get("/hls/{session_id}/index.m3u8")
 def hls_playlist(session_id: str, ticket: str = Query(...)):
     session = _require_ticket_session(session_id, ticket)
     if session.mode == PlaybackMode.DIRECT_PLAY.value:
         raise HTTPException(status_code=409, detail="This session does not use HLS")
     try:
-        playlist = _ensure_hls(session)
+        playlist = _existing_hls_playlist(session)
     except HLSJobError as exc:
         raise HTTPException(status_code=503, detail=f"HLS unavailable: {exc}")
     content = playlist.read_text(encoding="utf-8")
@@ -531,7 +557,7 @@ def hls_asset(session_id: str, asset_name: str, ticket: str = Query(...)):
     if not re.fullmatch(r"(?:init\.mp4|segment_\d+\.(?:m4s|ts))", asset_name):
         raise HTTPException(status_code=404, detail="HLS asset not found")
     try:
-        _ensure_hls(session)
+        _existing_hls_playlist(session)
     except HLSJobError as exc:
         raise HTTPException(status_code=503, detail=f"HLS unavailable: {exc}")
     path = hls_manager.session_dir(session_id) / asset_name

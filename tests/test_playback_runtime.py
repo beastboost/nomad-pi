@@ -255,3 +255,28 @@ def test_lite_native_hevc_preparation_does_not_enable_live_transcode(monkeypatch
         assert result["playback"]["type"] == "direct"
         assert result["session"]["metadata"]["native_copy_id"] == "hevc-job"
         assert result["plan"]["target"]["video_codec"] == "hevc"
+
+
+def test_late_heartbeat_cannot_resurrect_stopped_session(tmp_path):
+    store = PlaybackSessionStore(db_path=str(tmp_path / "sessions.db"))
+    session = store.create(user_id=1, path="/movie.mkv", mode="transcode_video")
+    store.update(session.id, state="stopped")
+    restored = store.update(session.id, state="paused", position=28)
+    assert restored.state == "stopped"
+    assert restored.position == 0
+
+
+def test_cedar_media_request_never_starts_worker(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.routers import playback_core as core
+    from app.services.playback.hls import HLSJobError
+    playlist = tmp_path / "index.m3u8"
+    monkeypatch.setattr(core.hls_manager, "playlist_path", lambda _: playlist)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Media GET must not start worker")
+    monkeypatch.setattr(core, "_ensure_hls", forbidden)
+    session = SimpleNamespace(id="cedar", metadata={"reasons": ["Verified CedarC H.264 hardware encoder available"]})
+    with pytest.raises(HLSJobError):
+        core._existing_hls_playlist(session)
+    playlist.write_text("#EXTM3U\n")
+    assert core._existing_hls_playlist(session) == playlist

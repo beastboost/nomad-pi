@@ -124,13 +124,20 @@
         return /(input\/output error|\berrno\s*5\b|\beio\b|no such device|transport endpoint is not connected|stale file handle)/i.test(message);
     }
 
+    let retirement = Promise.resolve();
     function retireSession(sessionId) {
-        if (!sessionId) return;
-        fetch(`${API}/playback/sessions/${encodeURIComponent(sessionId)}`, {
+        if (!sessionId) return retirement;
+        const close = () => fetch(`${API}/playback/sessions/${encodeURIComponent(sessionId)}`, {
             method: 'DELETE',
             headers: authHeaders(),
             keepalive: true,
-        }).catch(() => {});
+        }).then(response => {
+            if (!response.ok && ![404,410].includes(response.status)) {
+                console.warn('Playback retirement failed:', response.status);
+            }
+        }).catch(error => console.warn('Playback retirement failed:', error));
+        retirement = retirement.then(close, close);
+        return retirement;
     }
 
     function loadHlsLibrary() {
@@ -185,7 +192,7 @@
     async function heartbeat(state) {
         const current = Core.current;
         const v = V?.el;
-        if (!current || !v) return;
+        if (!current || !v || current.closing) return;
         try {
             const result = await api(`/playback/sessions/${encodeURIComponent(current.id)}/heartbeat`, {
                 method: 'POST',
@@ -209,9 +216,14 @@
         current.heartbeatTimer = setInterval(() => heartbeat(), 15000);
         const v = V?.el;
         if (!v) return;
-        v.addEventListener('playing', () => heartbeat('playing'));
-        v.addEventListener('pause', () => heartbeat('paused'));
-        v.addEventListener('ended', () => heartbeat('ended'));
+        v.addEventListener('playing', () => { if (Core.current === current && !current.closing) heartbeat('playing'); });
+        v.addEventListener('pause', () => { if (Core.current === current && !current.closing) heartbeat('paused'); });
+        v.addEventListener('ended', () => {
+            if (Core.current === current && !current.closing) {
+                stopHeartbeat(current);
+                retireSession(current.id);
+            }
+        });
     }
 
     function destroyHls(current) {
@@ -343,6 +355,8 @@
             }),
         });
         try {
+            await retirement;
+            if (state.cancelled) return null;
             let result = await start(preferSeekable);
             if (result?.preparation && !state.cancelled) {
                 preparationPanel(state);
@@ -388,9 +402,12 @@
         const mediaKind = kindOf(path);
         if (mediaKind !== 'video') return legacyPlayVideo(path, at);
 
+        let startedId = null;
         try {
+            if (Core.current) stopVideo();
             const result = await requestPlayback(path, at);
             if (!result) return;
+            startedId = result.session.id;
 
             console.info('[Nomad playback plan]', {
                 path,
@@ -442,6 +459,10 @@
             startHeartbeat(current);
         } catch (err) {
             console.warn('[Nomad playback core] optimized playback failed:', err);
+            if (startedId) {
+                if (Core.current?.id === startedId) stopVideo();
+                else retireSession(startedId);
+            }
             if (storageIoFailure(err)) {
                 toast('Storage read failed — the media drive disconnected or returned an I/O error. Playback stopped instead of retrying the drive.', 'error', 10000);
                 return;
@@ -459,6 +480,7 @@
         finishDrag(false);
         Core.touchScrubbing = false;
         if (retiring) {
+            retiring.closing = true;
             stopHeartbeat(retiring);
             destroyHls(retiring);
         }
@@ -467,6 +489,17 @@
         syncRange();
         retireSession(retiring?.id);
     };
+
+    if (typeof showScreen === 'function') {
+        const previousShowScreen = showScreen;
+        showScreen = function(name) {
+            if (name !== 'player' && (Core.current || Core.preparation)) stopVideo();
+            return previousShowScreen(name);
+        };
+    }
+    window.addEventListener('pagehide', () => {
+        if (Core.current || Core.preparation) stopVideo();
+    });
 
     if (legacyReconnectVideo) {
         reconnectVideo = function nomadReconnectVideo() {
@@ -585,7 +618,10 @@
                 method: 'POST',
                 body: JSON.stringify({ position: Math.max(0, Number(target) || 0) }),
             });
-            if (Core.current !== current) return;
+            if (Core.current !== current || current.closing) {
+                retireSession(result.session?.id);
+                return;
+            }
             current.offset = Number(result.source_offset || 0);
             const duration = Number(result.session?.duration || 0);
             if (duration > 0 && isFinite(duration)) current.sourceDuration = duration;
