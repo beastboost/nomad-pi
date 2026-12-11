@@ -25,6 +25,7 @@ def main():
     p.add_argument('--bind', required=True)
     p.add_argument('--port', type=int, default=8766)
     p.add_argument('--lifetime', type=int, default=600)
+    p.add_argument('--batch', type=int, choices=[1,2,3,4], default=2)
     a = p.parse_args()
     source = str(Path(a.source).resolve())
     probe = json.loads(sp.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=avg_frame_rate:format=duration','-of','json',source], timeout=15))
@@ -38,47 +39,97 @@ def main():
     prefix = '/' + secrets.token_urlsafe(18) + '/'
     lock = threading.Lock()
     stopping = threading.Event()
-    page = b'''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="background:#111;color:white;font:18px sans-serif"><h3>CedarC on-demand VOD</h3><video controls playsinline preload="metadata" width="100%" src="index.m3u8"></video><p>Fixed movie timeline. Try Play, then seek anywhere.</p></body>'''
+    page = b'''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="background:#111;color:white;font:18px sans-serif"><h3>CedarC batched VOD</h3><video controls playsinline preload="metadata" width="100%" src="index.m3u8"></video><p>Fixed movie timeline. Try Play, then seek anywhere.</p></body>'''
     lines = ['#EXTM3U','#EXT-X-VERSION:3',f'#EXT-X-TARGETDURATION:{math.ceil(step)}','#EXT-X-MEDIA-SEQUENCE:0','#EXT-X-PLAYLIST-TYPE:VOD','#EXT-X-INDEPENDENT-SEGMENTS']
     for n in range(count):
-        if n:
+        if n and n % a.batch == 0:
             lines.append('#EXT-X-DISCONTINUITY')
         lines.extend([f'#EXTINF:{float(min(step,duration-n*step)):.6f},',f'segment-{n}.ts'])
     playlist = ('\n'.join(lines+['#EXT-X-ENDLIST'])+'\n').encode()
 
     with tempfile.TemporaryDirectory(prefix='cedar-vod-') as tmp:
         root = Path(tmp)
+        active = None
+
+        def finish_active(cancel=False):
+            nonlocal active
+            if active is None:
+                return
+            proc, directory, started, base = active
+            if cancel and proc.poll() is None:
+                proc.terminate()
+            try:
+                rc = proc.wait(timeout=45 if not cancel else 25)
+            except sp.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=25)
+                rc = 1
+            active = None
+            if rc or cancel:
+                # A terminated muxer can finalize a short last segment.
+                # Never advertise it as a completed fixed-duration chunk.
+                import shutil
+                shutil.rmtree(directory, ignore_errors=True)
+                if not cancel:
+                    raise RuntimeError(f'Batch {base} failed ({rc})')
+            else:
+                print(f'Batch {base}: completed in {time.monotonic()-started:.2f}s',flush=True)
+
         def segment(n):
+            nonlocal active
             with lock:
                 if stopping.is_set():
                     raise RuntimeError('Preview stopping')
-                output = root / f'{n}.ts'
-                if not output.is_file():
-                    start = n*step
-                    length = min(step, duration-start)
-                    with tempfile.TemporaryDirectory(dir=root) as work:
-                        cmd = [sys.executable,a.worker,'--source',source,'--output',work,'--encoder',a.encoder,'--lock',a.lock,'--start',str(float(start)),'--duration',str(float(length))]
+                base = n // a.batch * a.batch
+                directory = root / f'batch-{base}'
+                name = f'segment_{n-base:05d}.ts'
+                output = directory / name
+                def ready():
+                    # FFmpeg publishes the file atomically before listing it.
+                    # The manifest is also atomically updated. Only serve
+                    # segments listed there, and only completed final segments.
+                    try:
+                        manifest = (directory/'index.m3u8').read_text()
+                        return output.is_file() and name in manifest.splitlines()
+                    except OSError:
+                        return False
+                if active and active[3] != base:
+                    if not ready():
+                        finish_active(cancel=base != active[3]+a.batch)
+                if not ready():
+                    if active is None or active[3] != base:
+                        directory.mkdir(exist_ok=True)
+                        start = base*step
+                        length = min(step*a.batch, duration-start)
+                        cmd = [sys.executable,a.worker,'--source',source,'--output',str(directory),'--encoder',a.encoder,'--lock',a.lock,'--start',str(float(start)),'--duration',str(float(length)),'--hls-time',str(float(step))]
                         t = time.monotonic()
-                        with open(Path(work)/'worker.log','w+') as log:
+                        with open(directory/'worker.log','w') as log:
                             proc = sp.Popen(cmd,stdout=log,stderr=log)
-                            try:
-                                rc = proc.wait(timeout=45)
-                            except sp.TimeoutExpired:
-                                proc.terminate()
-                                proc.wait(timeout=25)
-                                raise RuntimeError('Chunk timed out')
-                            if rc:
-                                log.seek(0)
-                                raise RuntimeError(log.read()[-2000:])
-                        target = Path(work)/'section.ts'
-                        sp.run(['ffmpeg','-v','error','-y','-i',str(Path(work)/'index.m3u8'),'-map','0:v:0','-map','0:a:0?','-c','copy','-mpegts_flags','+resend_headers+initial_discontinuity','-f','mpegts',str(target)],check=True,timeout=15)
-                        target.replace(output)
-                        print(f'Chunk {n}: {float(start):.3f}s + {float(length):.3f}s in {time.monotonic()-t:.2f}s',flush=True)
-                    files = sorted(root.glob('*.ts'),key=lambda x:x.stat().st_mtime)
-                    for old in files[:-16]:
-                        if old != output:
-                            old.unlink()
-                output.touch()
+                        active = (proc,directory,t,base)
+                    deadline = time.monotonic()+45
+                    while not ready():
+                        if stopping.is_set():
+                            finish_active(cancel=True)
+                            raise RuntimeError('Preview stopping')
+                        if active[0].poll() is not None:
+                            finish_active()
+                            if not ready():
+                                raise RuntimeError(f'Batch omitted chunk {n}')
+                            break
+                        if time.monotonic() >= deadline:
+                            finish_active(cancel=True)
+                            raise RuntimeError('Chunk timed out')
+                        time.sleep(.05)
+                    print(f'Chunk {n}: ready at {float(n*step):.3f}s',flush=True)
+                if active and active[0].poll() is not None:
+                    finish_active()
+                directory.touch()
+                # Cache at most eight batches; don't remove a running batch.
+                dirs = sorted(root.glob('batch-*'),key=lambda x:x.stat().st_mtime)
+                for old in dirs[:-8]:
+                    if old != directory and (not active or old != active[1]):
+                        import shutil
+                        shutil.rmtree(old,ignore_errors=True)
                 return output.read_bytes()
 
         class Handler(BaseHTTPRequestHandler):
@@ -143,6 +194,8 @@ def main():
                     server.handle_request()
             finally:
                 stopping.set()
+        with lock:
+            finish_active(cancel=True)
 
 
 if __name__ == '__main__': main()
