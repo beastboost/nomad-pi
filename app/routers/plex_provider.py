@@ -1,5 +1,6 @@
 """Read-only Plex library preview. Media remains upstream; no local media cache."""
 import json
+import logging
 import secrets
 import threading
 import time
@@ -146,7 +147,7 @@ def stream(sid:int,version:int,request:Request,_=Depends(permitted)):
     if not isinstance(key,str) or not re.fullmatch(r"/library/parts/\d+/\d+/file(?:\.[A-Za-z0-9]+)?",key):
         raise HTTPException(422,"Unsupported Plex part")
     r=upstream(key,range_header=request.headers.get("range"),method=request.method,accept="*/*")
-    headers={"Cache-Control":"private, no-store"}
+    headers={"Cache-Control":"private, no-store","Content-Encoding":"identity"}
     for name in ("Content-Length","Content-Range","Accept-Ranges"):
         if r.headers.get(name):
             headers[name]=r.headers[name]
@@ -226,7 +227,8 @@ def _rewrite(data,path,params,sid,session):
                 asset=secrets.token_urlsafe(12)
                 assets[asset]=(parsed.path,query)
                 session["reverse"][key]=asset
-        return "/api/plex/hls/"+sid+"/"+asset+(".m3u8" if parsed.path.endswith(".m3u8") else "")
+        suffix=".m3u8" if parsed.path.endswith(".m3u8") else ".ts"
+        return "/api/plex/hls/"+sid+"/"+asset+suffix
     lines=[]
     for line in data.decode("utf-8-sig").splitlines():
         if line and not line.startswith("#"):
@@ -261,35 +263,47 @@ def start_transcode(item_id:int,body:StartTranscode,admin=Depends(permitted)):
         _sessions[sid]={"uid":admin["id"],"seen":time.monotonic(),"assets":{"start":(PREFIX+"start.m3u8",params)},"reverse":{}}
     return {"id":sid,"url":f"/api/plex/hls/{sid}/start.m3u8"}
 
-@router.get("/hls/{sid}/{asset}")
+@router.api_route("/hls/{sid}/{asset}",methods=["GET","HEAD"])
 def transcode_asset(sid:str,asset:str,request:Request,admin=Depends(permitted)):
     session=_session(sid,admin)
     with _guard:
-        target=session["assets"].get(asset.removesuffix(".m3u8"))
+        target=session["assets"].get(asset.removesuffix(".m3u8").removesuffix(".ts"))
     if target is None:
         raise HTTPException(404,"Unknown Plex playback asset")
     path,params=target
-    r=upstream(path,params,range_header=request.headers.get("range"),accept="*/*",client_id=sid)
-    headers={"Cache-Control":"private, no-store"}
+    # Fetch whole, bounded TS segments and serve byte ranges locally. This
+    # avoids chunked/gzip media responses and inconsistent upstream ranges.
+    r=upstream(path,params,accept="*/*",client_id=sid)
+    headers={"Cache-Control":"private, no-store","Content-Encoding":"identity"}
     if path.endswith(".m3u8"):
         with r:
             data=r.read(4*1024*1024+1)
         if len(data)>4*1024*1024 or not data.lstrip().startswith(b"#EXTM3U"):
             raise HTTPException(502,"Plex did not return an HLS playlist")
-        return Response(_rewrite(data,path,params,sid,session),media_type="application/vnd.apple.mpegurl",headers=headers)
-    for name in ("Content-Length","Content-Range","Accept-Ranges"):
-        if r.headers.get(name):
-            headers[name]=r.headers[name]
-    mime=r.headers.get_content_type()
-    if path.endswith(".ts"):
-        mime="video/mp2t"
-    def chunks():
-        try:
-            while block:=r.read(256*1024):
-                yield block
-        finally:
-            r.close()
-    return StreamingResponse(chunks(),status_code=r.code,media_type=mime,headers=headers)
+        data=_rewrite(data,path,params,sid,session)
+        headers["Content-Length"]=str(len(data))
+        logging.getLogger(__name__).info("Plex HLS playlist %s: %s bytes",asset,len(data))
+        return Response(data if request.method=="GET" else b"",media_type="application/vnd.apple.mpegurl",headers=headers)
+    with r:
+        data=r.read(16*1024*1024+1)
+    if not data or len(data)>16*1024*1024 or data[0]!=0x47 or len(data)%188:
+        raise HTTPException(502,"Plex did not return a valid-sized MPEG-TS segment")
+    from app.routers.playback_core import parse_byte_range
+    size=len(data)
+    headers["Accept-Ranges"]="bytes"
+    status=200
+    try:
+        bounds=parse_byte_range(request.headers.get("range"),size)
+    except ValueError:
+        return Response(status_code=416,headers={"Content-Range":f"bytes */{size}"})
+    if bounds is not None:
+        start,end=bounds
+        data=data[start:end+1]
+        headers["Content-Range"]=f"bytes {start}-{end}/{size}"
+        status=206
+    headers["Content-Length"]=str(len(data))
+    logging.getLogger(__name__).info("Plex HLS TS %s: %s bytes; range=%s",asset,len(data),request.headers.get("range"))
+    return Response(data if request.method=="GET" else b"",status_code=status,media_type="video/mp2t",headers=headers)
 
 @router.post("/hls/{sid}/stop")
 def stop_transcode(sid:str,admin=Depends(permitted)):

@@ -59,6 +59,16 @@ $('play').onclick=async()=>{
         video.play().catch(()=>{$('playstatus').textContent='Press play in the video controls.';});
     }catch(e){if(g===playGeneration)$('playstatus').textContent=e.message;}
 };
+let lastEvent='idle';
+for(const event of ['loadstart','loadedmetadata','loadeddata','canplay','playing','waiting','stalled','seeking','seeked','pause','error','ended']){
+    video.addEventListener(event,()=>{lastEvent=event;});
+}
+setInterval(()=>{
+    if($('player').hidden)return;
+    let buffered=[];
+    for(let i=0;i<video.buffered.length;i++)buffered.push(video.buffered.start(i).toFixed(2)+'–'+video.buffered.end(i).toFixed(2));
+    $('diagnostics').textContent='Event: '+lastEvent+' | Ready: '+video.readyState+' | Network: '+video.networkState+'\nTime: '+video.currentTime.toFixed(2)+' / '+video.duration+' | Paused: '+video.paused+'\nBuffered: '+(buffered.join(', ')||'none')+'\nVideo: '+video.videoWidth+'×'+video.videoHeight+' | Error: '+(video.error?.message||video.error?.code||'none');
+},500);
 video.addEventListener('playing',()=>{$('playstatus').textContent=transcode?'Plex compatible stream playing':'Original stream playing';});
 video.addEventListener('error',()=>{$('playstatus').textContent='Playback failed. Media error '+(video.error?.code||'unknown')+'; inspect the Nomad/Plex logs.';});
 window.addEventListener('pagehide',close);
