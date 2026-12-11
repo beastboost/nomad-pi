@@ -24,6 +24,7 @@ from app.services.playback.planner import PlaybackPlan
 from app.services.playback.probe import ProbeError, probe_media
 from app.services.playback.store import PlaybackSession, PlaybackSessionStore
 from app.services.playback.tickets import StreamTicketSigner, TicketError
+from app.services.playback.cedar_vod import vod_manager, enabled as cedar_vod_enabled
 
 
 router = APIRouter(prefix="/api/playback", tags=["playback"])
@@ -143,6 +144,9 @@ def _metadata_for_session(source, plan, caps: ClientCapabilitiesRequest) -> dict
 
 def _playback_urls(session: PlaybackSession, ticket: str) -> dict:
     escaped = quote(ticket, safe="")
+    if (session.metadata or {}).get("cedar_vod"):
+        return {"type":"hls","finite":True,
+                "url":f"/api/playback/vod/{session.id}/master.m3u8?ticket={escaped}"}
     if session.mode == PlaybackMode.DIRECT_PLAY.value:
         return {
             "type": "direct",
@@ -165,6 +169,7 @@ def reap_cedar_sessions(*, shutdown=False, idle_seconds=90):
     with hls_manager._lock:
         ids = [sid for sid, job in hls_manager._jobs.items()
                if job.encoder == "cedar:h264"]
+    ids = set(ids).union(vod_manager.ids())
     for sid in ids:
         try:
             session = session_store.get(sid)
@@ -299,6 +304,13 @@ def start_playback(
     # Recover expired converter capacity before admitting a new video job.
     if plan.mode == PlaybackMode.TRANSCODE_VIDEO:
         reap_cedar_sessions()
+    if (cedar_vod_enabled() and request.prefer_seekable
+            and plan.mode == PlaybackMode.TRANSCODE_VIDEO
+            and "Verified CedarC H.264 hardware encoder available" in plan.reasons
+            and source.audio_codec == "aac" and source.pixel_format == "yuv420p"
+            and request.audio_track is None and request.subtitle_track is None
+            and (request.quality or "auto") in {"auto","original"}):
+        metadata["cedar_vod"] = True
     session = session_store.create(
         user_id=user_id,
         path=request.path,
@@ -403,7 +415,7 @@ def seek_playback_session(
         raise HTTPException(status_code=404, detail="Active playback session not found")
 
     target = float(request.position)
-    if session.mode == PlaybackMode.DIRECT_PLAY.value:
+    if session.mode == PlaybackMode.DIRECT_PLAY.value or (session.metadata or {}).get('cedar_vod'):
         updated = session_store.update(
             session_id, user_id=user_id, position=target, state="ready"
         ) or session
@@ -431,7 +443,7 @@ def seek_playback_session(
     return {
         "session": updated.to_dict(),
         "playback": _playback_urls(updated, ticket),
-        "source_offset": target if updated.mode != PlaybackMode.DIRECT_PLAY.value else 0,
+        "source_offset": target if updated.mode != PlaybackMode.DIRECT_PLAY.value and not (updated.metadata or {}).get("cedar_vod") else 0,
         "ticket_expires_in": ticket_signer.ttl_seconds,
     }
 
@@ -554,7 +566,7 @@ def _ticketed_playlist(content: str, ticket: str) -> str:
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
             lines.append(f"{stripped}?ticket={escaped}")
-        elif stripped.startswith("#EXT-X-MAP:") and 'URI="' in stripped:
+        elif stripped.startswith(("#EXT-X-MAP:", "#EXT-X-MEDIA:")) and 'URI="' in stripped:
             lines.append(re.sub(r'URI="([^"]+)"', rf'URI="\1?ticket={escaped}"', line))
         else:
             lines.append(line)
@@ -608,3 +620,33 @@ def hls_asset(session_id: str, asset_name: str, ticket: str = Query(...)):
     else:
         media_type = "video/iso.segment"
     return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, max-age=60"})
+
+
+
+@router.api_route("/vod/{session_id}/{asset:path}", methods=["GET","HEAD"])
+def cedar_vod_asset(session_id: str, asset: str, request: Request, ticket: str = Query(...)):
+    session = _require_ticket_session(session_id,ticket)
+    if not (session.metadata or {}).get("cedar_vod"):
+        raise HTTPException(status_code=409,detail="Not a finite video session")
+    try:
+        data,mime=vod_manager.read(session_id,asset)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404,detail="Finite video asset not found")
+    except HLSJobError as exc:
+        raise HTTPException(status_code=503,detail=str(exc))
+    if asset.endswith(".m3u8"):
+        data=_ticketed_playlist(data.decode("utf-8"),ticket).encode()
+    headers={"Cache-Control":"private, no-store","Accept-Ranges":"bytes"}
+    size=len(data)
+    try:
+        bounds=parse_byte_range(request.headers.get("range"),size)
+    except ValueError:
+        return Response(status_code=416,headers={"Content-Range":f"bytes */{size}"})
+    status=200
+    if bounds is not None:
+        start,end=bounds
+        data=data[start:end+1]
+        headers["Content-Range"]=f"bytes {start}-{end}/{size}"
+        status=206
+    headers["Content-Length"]=str(len(data))
+    return Response(data if request.method=="GET" else b"",status_code=status,media_type=mime,headers=headers)

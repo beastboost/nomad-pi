@@ -418,7 +418,8 @@
             });
 
             const isHls = result.playback?.type === 'hls';
-            const legacyStart = isHls ? 0 : Math.max(0, Number(result.session?.position ?? at) || 0);
+            const finite = result.playback?.finite === true;
+            const legacyStart = isHls && !finite ? 0 : Math.max(0, Number(result.session?.position ?? at) || 0);
             runLegacyPlayer(path, result.playback.url, legacyStart);
 
             const sourceDuration = Number(result.session?.duration || result.plan?.source?.duration || 0);
@@ -429,7 +430,8 @@
                 mode: result.plan?.mode,
                 quality: result.session?.quality || 'auto',
                 url: result.playback.url,
-                offset: isHls ? Math.max(0, Number(result.session?.position ?? at) || 0) : 0,
+                finite,
+                offset: isHls && !finite ? Math.max(0, Number(result.session?.position ?? at) || 0) : 0,
                 audioTrack: result.session?.audio_track ?? null,
                 subtitleTrack: result.session?.subtitle_track ?? null,
                 sourceDuration: sourceDuration > 0 && isFinite(sourceDuration) ? sourceDuration : 0,
@@ -452,6 +454,14 @@
                 }
                 toast(`${modeLabel || 'Optimized'} playback`, 'info', 2400);
                 await attachHls(current, true);
+                if (current.finite && legacyStart > 0 && V?.el) {
+                    const video = V.el;
+                    const resume = () => {
+                        if (Core.current === current) video.currentTime = legacyStart;
+                    };
+                    if (video.readyState >= 1) resume();
+                    else video.addEventListener('loadedmetadata',resume,{once:true});
+                }
             }
             if (!isHls && result.session?.metadata?.native_copy_id) {
                 $('#player-sub').textContent = 'MP4 · Full timeline';
@@ -675,7 +685,7 @@
     function seekAbsolute(target) {
         if (!canSeek() || Core.seeking || !Number.isFinite(target)) return;
         target = boundedTarget(target);
-        if (Core.current.type === 'hls') return seekHls(target);
+        if (Core.current.type === 'hls' && !Core.current.finite) return seekHls(target);
         V.el.currentTime = target;
         updateScrub();
     }
