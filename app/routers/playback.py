@@ -108,6 +108,10 @@ def _ensure_hls_with_selected_streams(session, fs_path=None):
         raise HLSJobError(str(detail)) from exc
 
     if metadata.get("cedar_vod"):
+        with _core.hls_manager._lock:
+            if any(job.process and job.process.poll() is None
+                   for job in _core.hls_manager._jobs.values()):
+                raise HLSJobError("Playback converter busy; close the other player")
         try:
             vod_manager.start(session.id,fs_path,caps)
         except Exception as exc:
