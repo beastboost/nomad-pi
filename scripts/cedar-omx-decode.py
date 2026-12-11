@@ -88,6 +88,16 @@ def main():
                 print(f'OMX-TIMING frame={count} raw_pts={buf.pts} stream_pts={pts} delta_ns={delta} duration={buf.duration} segment_start={segment.start} segment_time={segment.time} flags={int(buf.get_flags())}',file=sys.stderr,flush=True)
             if not a.inspect and pts==Gst.CLOCK_TIME_NONE:
                 raise RuntimeError('Missing decoded timestamp')
+            # An accurate seek may clip the first sample to the segment start.
+            # A sub-half-frame remainder belongs to the preceding CFR picture.
+            # Skip only that initial remainder, never conceal later timing errors.
+            period = Gst.SECOND/float(rate)
+            if (not a.inspect and first is None and start > 0
+                    and pts != Gst.CLOCK_TIME_NONE
+                    and abs(pts-start) < 2_000_000
+                    and 0 < buf.duration < period/2):
+                print(f'Skipping clipped initial frame: pts={pts}, duration={buf.duration}',file=sys.stderr,flush=True)
+                continue
             if first is None:
                 first=pts
                 if not a.inspect and abs(first-start)>1.5*Gst.SECOND/float(rate):
