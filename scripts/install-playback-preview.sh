@@ -24,6 +24,8 @@ printf '%s\n' "${files[@]}"
     if command -v node >/dev/null; then
         node --check app/static/js/playback-core.js
         node --check app/static/js/replacement-control.js
+        node --check app/static/js/plex-preview.js
+        node --check app/static/js/plex-library.js
     else
         echo "Node unavailable; JavaScript syntax check skipped"
     fi

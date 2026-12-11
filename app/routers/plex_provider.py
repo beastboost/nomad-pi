@@ -1,4 +1,4 @@
-"""Read-only Plex library preview. Media remains upstream; no local media cache."""
+"""Plex media provider: catalog, streaming, account progress and connection settings."""
 import json
 import os
 import tempfile
@@ -71,12 +71,12 @@ def catalog(path,params=None):
             if len(raw)>8*1024*1024:
                 raise ValueError("response too large")
             return json.loads(raw)["MediaContainer"]
-    except (ValueError,KeyError,TypeError):
+    except (ValueError,KeyError,TypeError, OSError):
         raise HTTPException(502,"Unexpected Plex catalog response") from None
 
 def item(x):
     key=str(x.get("ratingKey",""))
-    if not key.isdigit():
+    if not key.isdigit() or x.get("type") not in ("movie","show","season","episode"):
         return None
     thumb=x.get("thumb") or ""
     thumb=thumb if isinstance(thumb,str) and re.fullmatch(r"/library/metadata/\d+/thumb(?:/\d+)?",thumb) else ""
@@ -144,6 +144,8 @@ def stream(sid:int,version:int,request:Request,_=Depends(permitted)):
     items=catalog(f"/library/metadata/{sid}").get("Metadata",[])
     if not items:
         raise HTTPException(404,"Plex item not found")
+    if items[0].get("type") not in ("movie","episode"):
+        raise HTTPException(404,"Not a playable Plex video")
     media=items[0].get("Media",[])
     if version<0 or version>=len(media):
         raise HTTPException(404,"Plex version not found")
@@ -397,6 +399,8 @@ def progress(sid:int,body:Progress,admin=Depends(permitted)):
     if not re.fullmatch(r"[a-f0-9]{32}",body.client):
         raise HTTPException(400,"Invalid playback client")
     d=detail(sid,admin)
+    if d["type"] not in ("movie","episode"):
+        raise HTTPException(404,"Not a playable Plex video")
     duration=int(d.get("duration") or 0)
     if duration<=0 or not 0<=body.time<=duration+5000:
         raise HTTPException(400,"Invalid playback position")

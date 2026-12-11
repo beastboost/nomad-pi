@@ -103,6 +103,8 @@ def switch_burned_subtitle(
     tracks = _tracks(fs_path)
     metadata = copy.deepcopy(old.metadata or {})
     metadata.pop("native_copy_id", None)
+    if metadata.get("cedar_vod"):
+        raise HTTPException(status_code=409, detail="Close finite hardware playback before changing quality or tracks")
     caps = _capabilities(metadata)
     position = max(0.0, float(request.position or 0))
     selected_audio = _selected_audio(tracks, old.audio_track)

@@ -199,6 +199,8 @@ def switch_quality(
 
     metadata = copy.deepcopy(old.metadata or {})
     metadata.pop("native_copy_id", None)
+    if metadata.get("cedar_vod"):
+        raise HTTPException(status_code=409, detail="Close finite hardware playback before changing quality or tracks")
     # A manual profile intentionally exits multi-rendition ABR. Clear the
     # adaptive markers before planning/starting the replacement, otherwise the
     # compatibility facade would correctly route the new session back into ABR.

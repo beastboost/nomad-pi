@@ -64,7 +64,7 @@ async function attachCompatible(url,g){
     if(!Hls.isSupported())throw new Error('HLS.js unsupported on this browser. Select Native HLS.');
     engine='HLS.js '+Hls.version;
     video.disableRemotePlayback=true;
-    const player=new Hls({startPosition:resumeAt||-1,preferManagedMediaSource:true,maxBufferLength:20,maxMaxBufferLength:45,maxBufferSize:24*1024*1024,backBufferLength:20,
+    const player=new Hls({startPosition:resumeAt,preferManagedMediaSource:true,maxBufferLength:20,maxMaxBufferLength:45,maxBufferSize:24*1024*1024,backBufferLength:20,
         xhrSetup:xhr=>{const token=localStorage.getItem('nomad_auth_token');if(token)xhr.setRequestHeader('Authorization','Bearer '+token);}
     });
     hls=player;
@@ -76,7 +76,7 @@ async function attachCompatible(url,g){
     player.on(Hls.Events.ERROR,(_e,d)=>{
         if(!active())return;
         hlsInfo=[d.type,d.details,'fatal='+d.fatal,d.response?.code?'HTTP '+d.response.code:'',d.error?.message||d.reason||''].filter(Boolean).join(' | ');
-        if(d.fatal){$('playstatus').textContent='HLS.js error: '+hlsInfo;player.stopLoad();}
+        if(d.fatal){$('playstatus').textContent='HLS.js error: '+hlsInfo;player.stopLoad();if(transcode){const id=transcode;transcode=null;api('/hls/'+id+'/stop',{method:'POST'}).catch(()=>{});}}
     });
     player.attachMedia(video);
 }
@@ -167,7 +167,7 @@ video.addEventListener('playing',()=>{
     report('playing');
 });
 video.addEventListener('pause',()=>report('paused'));
-video.addEventListener('ended',()=>report('stopped'));
+video.addEventListener('ended',()=>{report('stopped');played=false;});
 setInterval(()=>{
     if(transcode)api('/hls/'+transcode+'/heartbeat',{method:'POST'}).catch(()=>{});
     if(played)report(video.paused?'paused':'playing');
@@ -197,7 +197,7 @@ async function boot(){
         if(id&&/^\d+$/.test(id)){
             if(['show','season'].includes(q.get('type')))open('/items/'+id+'/children',q.get('title')||'TV show');
             else detail(id);
-        }else if(lib&&/^\d+$/.test(lib))open('/libraries/'+lib+'/all'.replace('/all',''),d.libraries.find(x=>x.id===lib)?.title||'Plex');
+        }else if(lib&&/^\d+$/.test(lib))open('/libraries/'+lib,d.libraries.find(x=>x.id===lib)?.title||'Plex');
     }catch(e){fail(e);}
 }
 $('connection-form').onsubmit=async event=>{

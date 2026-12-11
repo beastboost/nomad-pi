@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Plex movie/TV shelves, server configuration, original Range proxy and HLS.js compatible playback using Plex-side transcoding.
+- Quality requests, automatic direct-play fallback, account-level watch progress and Continue Watching.
+- Opt-in unified UPnP gateway, combining the existing MiniDLNA index with remote Plex media.
+- Experimental verified A733 CedarC hardware encoding and finite fMP4 VOD with native seeking.
+
+### Improved
+- Expire abandoned Cedar and Plex playback sessions; preserve direct play for compatible files.
+- Native copy/remux preparation, offline playback recovery and hardware diagnostics.
+- Preserve MiniDLNA isolation on appliance upgrades; document migration, rollback and trust boundaries.
+
+### Validation
+- User-tested A733 H.264/HEVC playback, Plex HLS.js streaming and combined UPnP browsing. Full CI and remaining integration tests are not yet verified.
+
 ## [1.3.7] - 2026-07-14
 
 ### Added

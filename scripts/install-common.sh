@@ -380,6 +380,10 @@ enable_tivo=no
 wide_links=yes
 exclude=\$RECYCLE.BIN,\$Recycle.Bin,Recycled,System Volume Information,.Trashes,.Trash-*,.TemporaryItems,.Spotlight-V100,.fseventsd,lost+found,.AppleDouble,.DS_Store,Thumbs.db
 EOF
+    # Preserve unified gateway isolation on setup/update reruns.
+    if [ -f /etc/systemd/system/minidlna.service.d/90-nomad-unified.conf ]; then
+        printf '\nnetwork_interface=lo\n' >> "$tmp"
+    fi
     if [ ! -f /etc/minidlna.conf ] || ! diff -q "$tmp" /etc/minidlna.conf >/dev/null 2>&1; then
         nomad_sudo cp "$tmp" /etc/minidlna.conf
         nomad_sudo systemctl stop minidlna 2>/dev/null || true

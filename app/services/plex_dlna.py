@@ -18,6 +18,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, urlunsplit
 import urllib.request
+import urllib.error
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 from app.routers import plex_provider as plex
@@ -209,6 +210,10 @@ def soap_fault(code=701):
 class Server(ThreadingHTTPServer):
     daemon_threads=True
     allow_reuse_address=True
+    def get_request(self):
+        conn,addr=super().get_request()
+        conn.settimeout(30)
+        return conn,addr
     streams=threading.BoundedSemaphore(4)
 class Handler(BaseHTTPRequestHandler):
     server_version="NomadUPnP/0.1"
@@ -389,8 +394,9 @@ class ManagedGateway:
                 server.local_base=local_base
                 server.udn="uuid:"+str(uuid.uuid5(uuid.NAMESPACE_DNS,socket.gethostname()+":"+str(port)+":nomad-plex"))
                 self.stop_event=threading.Event();ready=threading.Event()
+                stop_event=self.stop_event
                 def discovery():
-                    try:ssdp(bind,net,server.base,server.udn,self.stop_event,ready)
+                    try:ssdp(bind,net,server.base,server.udn,stop_event,ready)
                     except OSError:LOG.exception("Managed UPnP SSDP failed")
                 self.http_thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.25},daemon=True)
                 self.ssdp_thread=threading.Thread(target=discovery,daemon=True)
