@@ -1,0 +1,52 @@
+(() => {
+'use strict';
+const $=id=>document.getElementById(id), status=$('status'), grid=$('grid'), video=$('video');
+let history=[],page=null,generation=0,selected=null;
+async function api(path){
+    const token=localStorage.getItem('nomad_auth_token');
+    const r=await fetch('/api/plex'+path,{credentials:'same-origin',headers:token?{Authorization:'Bearer '+token}:{}});
+    if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.detail||'HTTP '+r.status);}
+    return r.json();
+}
+function close(){video.pause();video.removeAttribute('src');video.load();$('player').hidden=true;selected=null;}
+$('close').onclick=close;
+function fail(e){status.textContent=e.message||String(e);}
+async function load(reset){
+    const current=++generation;
+    if(reset){grid.replaceChildren();page.start=0;}
+    status.textContent='Loading '+page.title+'…';$('more').hidden=true;
+    const p=page;
+    try{
+        const d=await api(p.path+'?start='+p.start+'&size=48');
+        if(current!==generation)return;
+        for(const x of d.items){
+            const b=document.createElement('button');b.className='tile';
+            if(x.thumb){const img=document.createElement('img');img.loading='lazy';img.alt='';const parts=x.thumb.split('/');img.src='/api/plex/art/'+parts[3]+(parts[5]?'?v='+parts[5]:'');b.append(img);}
+            const t=document.createElement('span');t.textContent=x.title;const sub=document.createElement('small');sub.textContent=[x.type,x.year].filter(Boolean).join(' · ');t.append(sub);b.append(t);
+            b.onclick=()=>{if(['show','season'].includes(x.type)){history.push({...p,start:0});open('/items/'+x.id+'/children',x.title);}else detail(x.id);};
+            grid.append(b);
+        }
+        p.start=d.next;status.textContent=p.title+' · '+grid.children.length+' of '+d.total;
+        $('more').hidden=!(d.items.length&&d.next<d.total);
+    }catch(e){if(current===generation)fail(e);}
+}
+function open(path,title){close();page={path,title,start:0};$('back').hidden=!history.length;load(true);}
+$('more').onclick=()=>load(false);
+$('back').onclick=()=>{const p=history.pop();if(p)open(p.path,p.title);};
+async function detail(id){
+    close();const current=++generation;
+    try{const d=await api('/items/'+id);if(current!==generation)return;selected=d;
+        $('title').textContent=d.title;$('description').textContent=d.summary||'';$('versions').replaceChildren();
+        for(const v of d.versions){const o=document.createElement('option');o.value=v.index;o.textContent=[v.resolution,v.container,v.video,v.audio].filter(Boolean).join(' · ');$('versions').append(o);}
+        $('play').disabled=!d.versions.length;$('playstatus').textContent=d.versions.length?'Original stream only. Unsupported browser formats may need transcoding in a later build.':'No supported single-part media found.';
+        $('player').hidden=false;$('player').scrollIntoView({behavior:'smooth',block:'start'});
+    }catch(e){fail(e);}
+}
+$('play').onclick=()=>{if(!selected)return;video.src='/api/plex/stream/'+selected.id+'/'+$('versions').value;
+    const resume=Number(selected.resume||0)/1000;
+    if(resume>0)video.addEventListener('loadedmetadata',()=>{if(Number.isFinite(video.duration)&&resume<video.duration)video.currentTime=resume;},{once:true});
+    video.play().catch(()=>{$('playstatus').textContent='Press play in the video controls. If it fails, the original codec may not be browser compatible.';});};
+video.addEventListener('error',()=>{$('playstatus').textContent='Original playback failed. Check Plex connectivity and browser codec support.';});
+window.addEventListener('pagehide',close);
+api('/libraries').then(d=>{status.textContent=d.libraries.length?'Choose a library.':'No movie or TV libraries available.';for(const l of d.libraries){const b=document.createElement('button');b.textContent=l.title;b.onclick=()=>{history=[];open('/libraries/'+l.id,l.title);};$('libs').append(b);}}).catch(fail);
+})();
