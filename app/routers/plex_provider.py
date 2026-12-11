@@ -1,5 +1,8 @@
 """Read-only Plex library preview. Media remains upstream; no local media cache."""
 import json
+import secrets
+import threading
+import time
 from pathlib import Path
 import re
 import urllib.request
@@ -7,6 +10,7 @@ import urllib.error
 import urllib.parse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
 from fastapi.responses import Response, StreamingResponse
 from app.routers.auth import get_current_admin
 from app.services.profile_policy import profile_policy_guard
@@ -36,11 +40,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):
         return None
 
-def upstream(path,params=None,range_header=None,method="GET",accept="application/json"):
+def upstream(path,params=None,range_header=None,method="GET",accept="application/json",client_id="nomad-pi-plex-preview"):
     base,token=config()
     url=base+path+("?" + urllib.parse.urlencode(params) if params else "")
     req=urllib.request.Request(url,method=method,headers={
-        "Accept":accept,"X-Plex-Product":"Nomad Pi","X-Plex-Client-Identifier":"nomad-pi-plex-preview",
+        "Accept":accept,"X-Plex-Product":"Nomad Pi","X-Plex-Client-Identifier":client_id,
         "Accept-Encoding":"identity"})
     req.add_unredirected_header("X-Plex-Token",token)
     if range_header:
@@ -160,3 +164,141 @@ def stream(sid:int,version:int,request:Request,_=Depends(permitted)):
         finally:
             r.close()
     return StreamingResponse(chunks(),status_code=status,headers=headers,media_type=mime)
+
+
+# Each browser transcode is isolated, and only URLs emitted by Plex may be
+# relayed. Never accept a client-supplied upstream path or URL.
+PREFIX="/video/:/transcode/universal/"
+_sessions={}
+_guard=threading.RLock()
+
+class StartTranscode(BaseModel):
+    version:int=0
+    quality:int=4000
+
+def _stop_remote(sid):
+    try:
+        with upstream(PREFIX+"stop",{"session":sid},client_id=sid) as r:
+            r.read(4096)
+    except HTTPException:
+        pass
+
+def _prune():
+    with _guard:
+        now=time.monotonic()
+        expired=[s for s,v in _sessions.items() if now-v["seen"]>180]
+        for s in expired:
+            _sessions.pop(s,None)
+    for s in expired:
+        _stop_remote(s)
+
+def _session(sid,admin):
+    with _guard:
+        s=_sessions.get(sid)
+        if s is None or s["uid"]!=admin["id"]:
+            raise HTTPException(404,"Plex playback session not found")
+        s["seen"]=time.monotonic()
+        return s
+
+def _rewrite(data,path,params,sid,session):
+    base,_=config()
+    origin=urllib.parse.urlsplit(base)
+    full=base+path+("?" + urllib.parse.urlencode(params) if params else "")
+    def uri(value):
+        parsed=urllib.parse.urlsplit(urllib.parse.urljoin(full,value))
+        if (parsed.scheme,parsed.netloc)!=(origin.scheme,origin.netloc):
+            raise HTTPException(502,"Unexpected external Plex playlist URI")
+        if not parsed.path.startswith(PREFIX+"session/"+sid+"/"):
+            raise HTTPException(502,"Unexpected Plex transcode playlist path")
+        if ".." in urllib.parse.unquote(parsed.path).split("/"):
+            raise HTTPException(502,"Invalid Plex transcode path")
+        query={k:v for k,v in urllib.parse.parse_qsl(parsed.query) if k.lower()!="x-plex-token"}
+        key=parsed.path+"?"+urllib.parse.urlencode(query)
+        with _guard:
+            if _sessions.get(sid) is not session:
+                raise HTTPException(410,"Plex playback closed")
+            assets=session["assets"]
+            # Stable route IDs for repeatedly refreshed playlists.
+            asset=session["reverse"].get(key)
+            if asset is None:
+                if len(assets)>=50000:
+                    raise HTTPException(502,"Plex playlist exceeds relay limit")
+                asset=secrets.token_urlsafe(12)
+                assets[asset]=(parsed.path,query)
+                session["reverse"][key]=asset
+        return "/api/plex/hls/"+sid+"/"+asset+(".m3u8" if parsed.path.endswith(".m3u8") else "")
+    lines=[]
+    for line in data.decode("utf-8-sig").splitlines():
+        if line and not line.startswith("#"):
+            lines.append(uri(line.strip()))
+        elif 'URI="' in line:
+            lines.append(re.sub(r'URI="([^"]+)"',lambda m:'URI="'+uri(m[1])+'"',line))
+        else:
+            lines.append(line)
+    return ("\n".join(lines)+"\n").encode()
+
+@router.post("/items/{item_id}/transcode")
+def start_transcode(item_id:int,body:StartTranscode,admin=Depends(permitted)):
+    _prune()
+    metadata=detail(item_id,admin)
+    if body.version not in [v["index"] for v in metadata["versions"]]:
+        raise HTTPException(404,"Plex version not found")
+    if body.quality not in (2000,4000,8000,12000):
+        raise HTTPException(400,"Unsupported playback quality")
+    sid=secrets.token_hex(16)
+    params={"path":f"/library/metadata/{item_id}","mediaIndex":body.version,"partIndex":0,
+            "protocol":"hls","session":sid,"X-Plex-Session-Identifier":sid,
+            "X-Plex-Client-Profile-Name":"Generic","X-Plex-Platform":"Generic",
+            "X-Plex-Client-Profile-Extra":"add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)",
+            "directPlay":0,"directStream":0,"directStreamAudio":0,"hasMDE":1,
+            "location":"lan","offset":0,"fastSeek":1,"videoQuality":100,
+            "videoResolution":"1280x720" if body.quality==2000 else "1920x1080",
+            "maxVideoBitrate":body.quality,"autoAdjustQuality":0,
+            "subtitles":"none","subtitleStreamID":0,"audioBoost":100}
+    with _guard:
+        if len(_sessions)>=4:
+            raise HTTPException(503,"Too many Plex transcode sessions")
+        _sessions[sid]={"uid":admin["id"],"seen":time.monotonic(),"assets":{"start":(PREFIX+"start.m3u8",params)},"reverse":{}}
+    return {"id":sid,"url":f"/api/plex/hls/{sid}/start.m3u8"}
+
+@router.get("/hls/{sid}/{asset}")
+def transcode_asset(sid:str,asset:str,request:Request,admin=Depends(permitted)):
+    session=_session(sid,admin)
+    with _guard:
+        target=session["assets"].get(asset.removesuffix(".m3u8"))
+    if target is None:
+        raise HTTPException(404,"Unknown Plex playback asset")
+    path,params=target
+    r=upstream(path,params,range_header=request.headers.get("range"),accept="*/*",client_id=sid)
+    headers={"Cache-Control":"private, no-store"}
+    if path.endswith(".m3u8"):
+        with r:
+            data=r.read(4*1024*1024+1)
+        if len(data)>4*1024*1024 or not data.lstrip().startswith(b"#EXTM3U"):
+            raise HTTPException(502,"Plex did not return an HLS playlist")
+        return Response(_rewrite(data,path,params,sid,session),media_type="application/vnd.apple.mpegurl",headers=headers)
+    for name in ("Content-Length","Content-Range","Accept-Ranges"):
+        if r.headers.get(name):
+            headers[name]=r.headers[name]
+    mime=r.headers.get_content_type()
+    if path.endswith(".ts"):
+        mime="video/mp2t"
+    def chunks():
+        try:
+            while block:=r.read(256*1024):
+                yield block
+        finally:
+            r.close()
+    return StreamingResponse(chunks(),status_code=r.code,media_type=mime,headers=headers)
+
+@router.post("/hls/{sid}/stop")
+def stop_transcode(sid:str,admin=Depends(permitted)):
+    with _guard:
+        s=_sessions.get(sid)
+        if s is None:
+            return {"stopped":True}
+        if s["uid"]!=admin["id"]:
+            raise HTTPException(404,"Plex playback session not found")
+        _sessions.pop(sid)
+    _stop_remote(sid)
+    return {"stopped":True}

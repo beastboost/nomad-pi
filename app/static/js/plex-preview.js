@@ -1,14 +1,15 @@
 (() => {
 'use strict';
 const $=id=>document.getElementById(id), status=$('status'), grid=$('grid'), video=$('video');
-let history=[],page=null,generation=0,selected=null;
-async function api(path){
+let history=[],page=null,generation=0,selected=null,transcode=null,playGeneration=0;
+async function api(path,options={}){
     const token=localStorage.getItem('nomad_auth_token');
-    const r=await fetch('/api/plex'+path,{credentials:'same-origin',headers:token?{Authorization:'Bearer '+token}:{}});
+    const r=await fetch('/api/plex'+path,{credentials:'same-origin',...options,headers:{...(token?{Authorization:'Bearer '+token}:{}),...(options.headers||{})}});
     if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.detail||'HTTP '+r.status);}
     return r.json();
 }
-function close(){video.pause();video.removeAttribute('src');video.load();$('player').hidden=true;selected=null;}
+function stopPlayback(){++playGeneration;video.pause();video.removeAttribute('src');video.load();if(transcode){const id=transcode;transcode=null;api('/hls/'+id+'/stop',{method:'POST',keepalive:true}).catch(()=>{});}}
+function close(){stopPlayback();$('player').hidden=true;selected=null;}
 $('close').onclick=close;
 function fail(e){status.textContent=e.message||String(e);}
 async function load(reset){
@@ -38,15 +39,28 @@ async function detail(id){
     try{const d=await api('/items/'+id);if(current!==generation)return;selected=d;
         $('title').textContent=d.title;$('description').textContent=d.summary||'';$('versions').replaceChildren();
         for(const v of d.versions){const o=document.createElement('option');o.value=v.index;o.textContent=[v.resolution,v.container,v.video,v.audio].filter(Boolean).join(' · ');$('versions').append(o);}
-        $('play').disabled=!d.versions.length;$('playstatus').textContent=d.versions.length?'Original stream only. Unsupported browser formats may need transcoding in a later build.':'No supported single-part media found.';
+        $('play').disabled=$('original').disabled=!d.versions.length;$('playstatus').textContent=d.versions.length?'Compatible playback uses the Plex server to convert to H.264/AAC. Original playback avoids conversion.':'No supported single-part media found.';
         $('player').hidden=false;$('player').scrollIntoView({behavior:'smooth',block:'start'});
     }catch(e){fail(e);}
 }
-$('play').onclick=()=>{if(!selected)return;video.src='/api/plex/stream/'+selected.id+'/'+$('versions').value;
+$('original').onclick=()=>{if(!selected)return;stopPlayback();video.src='/api/plex/stream/'+selected.id+'/'+$('versions').value;
     const resume=Number(selected.resume||0)/1000;
     if(resume>0)video.addEventListener('loadedmetadata',()=>{if(Number.isFinite(video.duration)&&resume<video.duration)video.currentTime=resume;},{once:true});
     video.play().catch(()=>{$('playstatus').textContent='Press play in the video controls. If it fails, the original codec may not be browser compatible.';});};
-video.addEventListener('error',()=>{$('playstatus').textContent='Original playback failed. Check Plex connectivity and browser codec support.';});
+$('play').onclick=async()=>{
+    if(!selected)return;
+    stopPlayback();
+    const g=playGeneration, item=selected;
+    $('playstatus').textContent='Starting Plex transcoder…';
+    try{
+        const d=await api('/items/'+item.id+'/transcode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:Number($('versions').value),quality:4000})});
+        if(g!==playGeneration){api('/hls/'+d.id+'/stop',{method:'POST',keepalive:true}).catch(()=>{});return;}
+        transcode=d.id;video.src=d.url;
+        video.play().catch(()=>{$('playstatus').textContent='Press play in the video controls.';});
+    }catch(e){if(g===playGeneration)$('playstatus').textContent=e.message;}
+};
+video.addEventListener('playing',()=>{$('playstatus').textContent=transcode?'Plex compatible stream playing':'Original stream playing';});
+video.addEventListener('error',()=>{$('playstatus').textContent='Playback failed. Media error '+(video.error?.code||'unknown')+'; inspect the Nomad/Plex logs.';});
 window.addEventListener('pagehide',close);
 api('/libraries').then(d=>{status.textContent=d.libraries.length?'Choose a library.':'No movie or TV libraries available.';for(const l of d.libraries){const b=document.createElement('button');b.textContent=l.title;b.onclick=()=>{history=[];open('/libraries/'+l.id,l.title);};$('libs').append(b);}}).catch(fail);
 })();
