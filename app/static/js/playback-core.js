@@ -323,6 +323,7 @@
                 heartbeatTimer: null,
             };
             Core.current = current;
+            syncRange();
             V.nomadPlaybackSession = current.id;
             V.nomadOffset = current.offset;
 
@@ -354,6 +355,7 @@
 
     stopVideo = function nomadStopVideo() {
         const retiring = Core.current;
+        finishDrag(false);
         Core.touchScrubbing = false;
         if (retiring) {
             stopHeartbeat(retiring);
@@ -361,6 +363,7 @@
         }
         legacyStopVideo();
         Core.current = null;
+        syncRange();
         retireSession(retiring?.id);
     };
 
@@ -382,7 +385,9 @@
             const v = V?.el;
             const total = absoluteDuration();
             if (!current || current.type !== 'hls' || !v || total <= 0) {
-                return legacyUpdateScrub();
+                const result = legacyUpdateScrub();
+                syncRange();
+                return result;
             }
             const elapsed = absolutePosition();
             const pct = Math.max(0, Math.min(100, (elapsed / total) * 100));
@@ -390,6 +395,7 @@
             $('#player-knob').style.left = `${pct}%`;
             $('#player-elapsed').textContent = fmtTime(elapsed);
             $('#player-remaining').textContent = `-${fmtTime(Math.max(0, total - elapsed))}`;
+            syncRange();
         };
     }
 
@@ -497,8 +503,8 @@
     }
 
     const scrubber = $('#player-scrubber');
-    let gesture = null;
-    let lastTouch = 0;
+    let range = null;
+    let drag = null;
 
     function canSeek() {
         return Boolean(Core.current && V?.el && absoluteDuration() > 0);
@@ -506,13 +512,6 @@
 
     function boundedTarget(target) {
         return Math.max(0, Math.min(Math.max(0, absoluteDuration() - 0.5), target));
-    }
-
-    function scrubTarget(clientX) {
-        const track = $('#player-scrubber .scrub-track');
-        const rect = track?.getBoundingClientRect();
-        if (!rect?.width) return null;
-        return boundedTarget((clientX - rect.left) / rect.width * absoluteDuration());
     }
 
     function previewSeek(target) {
@@ -523,6 +522,17 @@
         $('#player-knob').style.left = pct + '%';
         $('#player-elapsed').textContent = fmtTime(target);
         $('#player-remaining').textContent = '-' + fmtTime(Math.max(0, total - target));
+        if (range) range.setAttribute('aria-valuetext', fmtTime(target) + ' of ' + fmtTime(total));
+    }
+
+    function syncRange() {
+        if (!range || drag || Core.seeking) return;
+        const total = absoluteDuration();
+        range.disabled = !canSeek();
+        range.max = String(total > 0 ? total : 1);
+        range.value = String(Math.min(total || 0, absolutePosition()));
+        if (total > 0) range.setAttribute('aria-valuetext',
+            fmtTime(Number(range.value)) + ' of ' + fmtTime(total));
     }
 
     function seekAbsolute(target) {
@@ -533,59 +543,107 @@
         updateScrub();
     }
 
+    function finishDrag(commit) {
+        const done = drag;
+        if (!done) return;
+        drag = null;
+        Core.touchScrubbing = false;
+        $('#screen-player')?.classList.remove('nomad-scrubbing');
+        if (typeof showChrome === 'function') showChrome();
+        if (commit && done.changed && Core.current === done.current
+                && Core.current.id === done.id && V?.el === done.video) {
+            seekAbsolute(Number(range.value));
+        }
+        updateScrub();
+        syncRange();
+    }
+
     if (scrubber) {
-        scrubber.style.touchAction = 'none';
-        scrubber.addEventListener('touchstart', event => {
-            if (!canSeek() || Core.seeking || event.touches.length !== 1) return;
-            const target = scrubTarget(event.touches[0].clientX);
-            if (target == null) return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            gesture = { current: Core.current, id: Core.current.id,
-                        touch: event.touches[0].identifier, target };
-            Core.touchScrubbing = true;
-            previewSeek(target);
-        }, { capture: true, passive: false });
-        scrubber.addEventListener('touchmove', event => {
-            if (!gesture) return;
-            const touch = Array.from(event.touches).find(t => t.identifier === gesture.touch);
-            if (!touch) return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            const target = scrubTarget(touch.clientX);
-            if (target != null) {
-                gesture.target = target;
-                previewSeek(target);
-            }
-        }, { capture: true, passive: false });
-        scrubber.addEventListener('touchend', event => {
-            if (!gesture) return;
-            const touch = Array.from(event.changedTouches).find(t => t.identifier === gesture.touch);
-            if (!touch) return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            const done = gesture;
-            gesture = null;
-            Core.touchScrubbing = false;
-            lastTouch = Date.now();
-            if (Core.current === done.current && Core.current.id === done.id) {
-                seekAbsolute(scrubTarget(touch.clientX) ?? done.target);
-            }
-            updateScrub();
-        }, { capture: true, passive: false });
-        scrubber.addEventListener('touchcancel', () => {
-            gesture = null;
-            Core.touchScrubbing = false;
-            updateScrub();
-        }, true);
-        scrubber.addEventListener('click', event => {
-            if (!canSeek()) return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            if (Date.now() - lastTouch < 750 || Core.seeking) return;
-            const target = scrubTarget(event.clientX);
-            if (target != null) seekAbsolute(target);
-        }, true);
+        const track = scrubber.querySelector('.scrub-track');
+        if (track) {
+            // The browser owns the actual thumb and drag gesture. Keep the
+            // legacy display nodes for existing player code, but hide them.
+            range = document.createElement('input');
+            range.type = 'range';
+            range.id = 'nomad-video-seek';
+            range.min = '0';
+            range.max = '1';
+            range.step = '0.1';
+            range.value = '0';
+            range.disabled = true;
+            range.setAttribute('aria-label', 'Seek through video');
+            track.hidden = true;
+            track.style.display = 'none';
+            track.insertAdjacentElement('afterend', range);
+
+            const style = document.createElement('style');
+            style.textContent = `
+                #player-scrubber { padding: 0; margin: 0; touch-action: auto; }
+                #nomad-video-seek {
+                    display: block; box-sizing: border-box; width: 100%;
+                    height: 44px; margin: 0; padding: 0; border: 0;
+                    accent-color: var(--color-accent);
+                    cursor: pointer; touch-action: none;
+                    -webkit-user-select: none; user-select: none;
+                }
+                #player-scrubber .scrub-times { margin-top: 0; }
+                #screen-player.nomad-scrubbing .player-controls {
+                    opacity: 1 !important; transform: none !important;
+                    pointer-events: auto !important;
+                }
+                @media (pointer: coarse) {
+                    #screen-player.chrome-hidden .player-controls {
+                        opacity: 1; transform: none; pointer-events: auto;
+                    }
+                }
+            `;
+            document.head.appendChild(style);
+
+            const begin = () => {
+                if (drag || !canSeek() || Core.seeking) return;
+                drag = { current: Core.current, id: Core.current.id,
+                         video: V.el, changed: false };
+                Core.touchScrubbing = true;
+                $('#screen-player')?.classList.add('nomad-scrubbing');
+                if (typeof releaseChrome === 'function') releaseChrome();
+            };
+            // Do not cancel default pointer/touch events: Safari needs them
+            // to move the native range thumb. Input previews; change commits.
+            range.addEventListener('pointerdown', begin);
+            range.addEventListener('touchstart', begin, { passive: true });
+            range.addEventListener('input', () => {
+                begin();
+                if (!drag) return;
+                drag.changed = true;
+                previewSeek(Number(range.value));
+            });
+            range.addEventListener('change', () => {
+                begin();
+                if (drag) drag.changed = true;
+                finishDrag(true);
+            });
+            // Some browser versions emit change only after pointerup.
+            // Let that event run first; finish once if it is not emitted.
+            const end = () => {
+                const pending = drag;
+                if (pending) setTimeout(() => {
+                    if (drag === pending) finishDrag(true);
+                }, 0);
+            };
+            window.addEventListener('pointerup', end, true);
+            window.addEventListener('touchend', end, { capture: true, passive: true });
+            window.addEventListener('pointercancel', () => finishDrag(false), true);
+            window.addEventListener('touchcancel', () => finishDrag(false), true);
+            range.addEventListener('blur', () => finishDrag(true));
+            // The legacy scrubber is a bubbling click handler; keep it from
+            // issuing a second seek, without preventing native range behavior.
+            range.addEventListener('click', event => event.stopPropagation());
+            scrubber.addEventListener('click', event => {
+                if (event.target === range) return;
+                event.stopImmediatePropagation();
+            }, true);
+            syncRange();
+        }
     }
 
     // Capture before the legacy controls, which only know the current HLS window.
