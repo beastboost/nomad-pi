@@ -14,6 +14,7 @@ import os
 import psutil
 
 from app.services.playback.compat import BrowserPlaybackPlanner
+from app.services.playback.cedar_a733 import cedar_available, cedar_source_supported
 from app.services.playback.planner import (
     ClientCapabilities,
     MediaProbe,
@@ -47,6 +48,18 @@ class LiteBrowserPlaybackPlanner(BrowserPlaybackPlanner):
 
     def plan(self, source: MediaProbe, client: ClientCapabilities) -> PlaybackPlan:
         plan = super().plan(source, client)
+        if (plan.mode != PlaybackMode.DIRECT_PLAY
+                and cedar_available()
+                and cedar_source_supported(source.video_codec, source.width, source.height)
+                and {"h264", "avc"}.intersection(client.video_codecs)
+                and "aac" in client.audio_codecs and "mp4" in client.containers
+                and (plan.mode == PlaybackMode.TRANSCODE_VIDEO
+                     or source.video_codec in {"hevc", "h265"})):
+            return PlaybackPlan(
+                mode=PlaybackMode.TRANSCODE_VIDEO,
+                reasons=tuple(plan.reasons) + ("Verified CedarC H.264 hardware encoder available",),
+                target_container="mp4", target_video_codec="h264", target_audio_codec="aac",
+            )
         if not lite_playback_enabled() or live_video_transcode_enabled():
             return plan
 

@@ -118,3 +118,98 @@ def test_retry_only_requeues_failed_or_cancelled(tmp_path):
     assert retried.status == "queued"
     assert retried.progress == 0
     assert retried.error is None
+
+
+def test_native_timeline_never_encodes_video(tmp_path):
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    source = tmp_path / "movie.mkv"
+    source.touch()
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    probe = MediaProbe(container="mkv", video_codec="h264", audio_codec="ac3",
+                       pixel_format="yuv420p", width=1920, height=1080, duration=120)
+    commands = manager._commands(job, probe, tmp_path / "native.mp4")
+    assert len(commands) == 1
+    _, cmd = commands[0]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert cmd[cmd.index("-ac") + 1] == "2"
+    assert cmd[cmd.index("-movflags") + 1] == "+faststart"
+    incompatible = MediaProbe(container="mkv", video_codec="hevc",
+                              pixel_format="yuv420p", width=1920, height=1080, duration=120)
+    assert manager._commands(job, incompatible, tmp_path / "native.mp4") == []
+
+
+def test_native_timeline_real_media(tmp_path):
+    import shutil
+    import subprocess
+    import pytest
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg required for media regression")
+    source = tmp_path / "movie.mkv"
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i",
+                    "sine=frequency=400:sample_rate=48000", "-t", "3",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24",
+                    "-c:a", "aac", str(source)], check=True, timeout=30)
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    from app.services.playback.probe import probe_media
+    probe = probe_media(str(source))
+    output = tmp_path / "native.mp4"
+    _, command = manager._commands(job, probe, output)[0]
+    subprocess.run(command, capture_output=True, check=True, timeout=30)
+    def video_hashes(path):
+        result = subprocess.run([ffmpeg, "-v", "error", "-i", str(path), "-map", "0:v:0",
+                                 "-f", "framemd5", "-"], capture_output=True, text=True,
+                                check=True, timeout=30)
+        return [line.split(",")[-1].strip() for line in result.stdout.splitlines()
+                if line and not line.startswith("#")]
+    assert video_hashes(source) == video_hashes(output)
+    subprocess.run([ffmpeg, "-v", "error", "-xerror", "-ss", "2", "-i", str(output),
+                    "-t", "0.5", "-f", "null", "-"], check=True, timeout=30)
+    assert 2.9 < probe_media(str(output)).duration < 3.2
+
+
+def test_native_timeline_aac_is_fast_stream_copy(tmp_path):
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    source = tmp_path / "movie.mkv"
+    source.touch()
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    probe = MediaProbe(container="mkv", video_codec="h264", audio_codec="aac",
+                       pixel_format="yuv420p", width=1920, height=816, duration=5960)
+    _, cmd = manager._commands(job, probe, tmp_path / "native.mp4")[0]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert "-ac" not in cmd
+    assert cmd[cmd.index("-movflags") + 1] == "+faststart"
+
+
+def test_native_hevc_main_copies_and_retags(tmp_path):
+    from app.services.offline_sync import native_timeline_supported, native_client_supported
+    from app.services.playback.planner import ClientCapabilities
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    source = tmp_path / "movie.mkv"
+    source.touch()
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    probe = MediaProbe(container="mkv", video_codec="hevc", video_profile="Main",
+                       audio_codec="aac", pixel_format="yuv420p", width=1918, height=802,
+                       duration=6272, bitrate=2025188)
+    assert native_timeline_supported(probe)
+    caps = ClientCapabilities.from_values(containers=["mp4"], video_codecs=["hevc"], audio_codecs=["aac"])
+    assert native_client_supported(probe, caps)
+    assert not native_client_supported(probe, ClientCapabilities.from_values(containers=["mp4"], video_codecs=["h264"], audio_codecs=["aac"]))
+    assert not native_client_supported(probe, ClientCapabilities.from_values(containers=["mp4"], video_codecs=["hevc"], audio_codecs=["aac"], max_width=1280))
+    _, cmd = manager._commands(job, probe, tmp_path / "native.mp4")[0]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert cmd[cmd.index("-tag:v") + 1] == "hvc1"
+    assert cmd[cmd.index("-movflags") + 1] == "+faststart"

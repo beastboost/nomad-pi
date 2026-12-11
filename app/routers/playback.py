@@ -64,6 +64,7 @@ from app.routers.playback_abr import (
 )
 from app.services.playback.abr import ABRJobError
 from app.services.playback.hls import HLSJobError
+from app.services.playback.cedar_vod import vod_manager
 from app.services.playback.lite_browser_policy import LiteBrowserPlaybackPlanner
 
 
@@ -106,6 +107,19 @@ def _ensure_hls_with_selected_streams(session, fs_path=None):
         detail = getattr(exc, "detail", None) or str(exc)
         raise HLSJobError(str(detail)) from exc
 
+    if metadata.get("cedar_vod"):
+        with _core.hls_manager._lock:
+            if any(job.process and job.process.poll() is None
+                   for job in _core.hls_manager._jobs.values()):
+                raise HLSJobError("Playback converter busy; close the other player")
+        try:
+            vod_manager.start(session.id,fs_path,caps)
+        except Exception as exc:
+            raise HLSJobError(str(exc)) from exc
+        return None
+
+    if vod_manager.ids():
+        raise HLSJobError("Finite video converter busy; close the other player")
     burn_subtitle = metadata.get("burn_subtitle")
     _core.hls_manager.ensure_job(
         session_id=session.id,
@@ -116,6 +130,7 @@ def _ensure_hls_with_selected_streams(session, fs_path=None):
         audio_stream_index=session.audio_track,
         subtitle_stream_index=(session.subtitle_track if burn_subtitle else None),
         source_video_codec=source.get("video_codec"),
+        compatibility_ts="aac" in (caps.get("audio_codecs") or []),
         source_width=source.get("width"),
         source_height=source.get("height"),
         max_width=caps.get("max_width"),
@@ -137,12 +152,15 @@ def _playback_urls_with_adaptive(session, ticket: str) -> dict:
 
 
 def _stop_all_hls(session_id: str, *, remove_cache: bool = False) -> None:
+    vod_manager.stop(session_id)
     _original_hls_stop(session_id, remove_cache=remove_cache)
     _abr_manager.stop(session_id, remove_cache=remove_cache)
 
 
 def _status_all_hls(session_id: str) -> dict:
     session = _core.session_store.get(session_id)
+    if session and (session.metadata or {}).get("cedar_vod"):
+        return vod_manager.status(session_id)
     if session and (session.metadata or {}).get("abr"):
         return {"adaptive": True, **_abr_manager.status(session_id)}
     return _original_hls_status(session_id)

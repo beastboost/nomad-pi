@@ -182,6 +182,9 @@ def switch_audio_track(
         raise HTTPException(status_code=404, detail="Audio stream not found")
 
     metadata = copy.deepcopy(old.metadata or {})
+    metadata.pop("native_copy_id", None)
+    if metadata.get("cedar_vod"):
+        raise HTTPException(status_code=409, detail="Close finite hardware playback before changing quality or tracks")
     caps = metadata.get("capabilities") or {}
     target = metadata.setdefault("target", {})
     audio_codec = str(selected.get("codec") or "").lower()

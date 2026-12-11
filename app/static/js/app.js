@@ -48,4 +48,5 @@
     document.write(`<script src="js/qol-polish.js?v=${encodeURIComponent(version)}"><\/script>`);
     document.write(`<script src="js/reader-state.js?v=${encodeURIComponent(version)}"><\/script>`);
     document.write(`<script src="js/reader-ui-polish.js?v=${encodeURIComponent(version)}"><\/script>`);
+    document.write(`<script src="js/plex-library.js?v=${encodeURIComponent(version)}"><\/script>`);
 })();

@@ -204,6 +204,12 @@ def _run_startup_tasks():
 
     # Start scheduler
     scheduler.add_job(cleanup_old_uploads, 'interval', hours=12)
+    scheduler.add_job(playback.reap_cedar_sessions, 'interval', seconds=10,
+                      id='cedar_session_reaper', max_instances=1, coalesce=True, replace_existing=True)
+    from app.routers import plex_provider
+    scheduler.add_job(plex_provider._prune,'interval',seconds=30,id='plex_session_reaper',max_instances=1,coalesce=True,replace_existing=True)
+    from app.services.plex_dlna import managed as upnp
+    scheduler.add_job(upnp.ensure,'interval',seconds=15,id='nomad_upnp',max_instances=1,coalesce=True,replace_existing=True)
     scheduler.start()
     logger.info("Background scheduler started")
 
@@ -274,8 +280,15 @@ def _run_startup_tasks():
 @asynccontextmanager
 async def lifespan(app):
     _run_startup_tasks()
-    yield
-    ingest.stop_ingest_service()
+    try:
+        yield
+    finally:
+        scheduler.shutdown(wait=True)
+        from app.services.plex_dlna import managed as upnp
+        upnp.stop()
+        playback.reap_cedar_sessions(shutdown=True)
+        plex_provider.shutdown_transcodes()
+        ingest.stop_ingest_service()
 
 
 app = FastAPI(title="Nomad Pi", lifespan=lifespan)
@@ -401,6 +414,8 @@ app.include_router(playlists.router)  # Playlists (has its own auth)
 app.include_router(playlists.ratings_router)  # Ratings & reviews (has its own auth)
 app.include_router(tmdb.router)  # TMDB integration (has its own auth)
 app.include_router(playback.router)  # Nomad Pi 2.x playback planning core
+from app.routers import plex_provider
+app.include_router(plex_provider.router)
 
 @app.middleware("http")
 async def protect_data(request: Request, call_next):
