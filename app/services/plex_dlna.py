@@ -5,6 +5,8 @@ No account login exists in UPnP AV: every device in the chosen subnet can browse
 the configured Plex account's movie/TV libraries. Explicit opt-in only.
 """
 import argparse
+import json
+from pathlib import Path
 import ipaddress
 import logging
 import re
@@ -87,7 +89,7 @@ def folder(root,key,parent,title):
     element(x,DC,"title",title)
     element(x,UPNP,"class","object.container.storageFolder")
 
-def local_browse(object_id,flag,start,requested,local_base):
+def local_browse(object_id,flag,start,requested,local_base,public_base=None):
     # Reuse MiniDLNA's index and HTTP delivery. Only SOAP Browse is relayed.
     envelope=ET.Element(tag(SOAP,"Envelope"))
     body=ET.SubElement(envelope,tag(SOAP,"Body"))
@@ -114,7 +116,10 @@ def local_browse(object_id,flag,start,requested,local_base):
                 # MiniDLNA may use its own interface address in generated URLs.
                 # Keep its resource path, but advertise the known LAN origin.
                 if uri.scheme=="http" and uri.path.startswith(("/MediaItems/","/AlbumArt/","/Resized/","/Thumbnails/","/Captions/")):
-                    child.text=urlunsplit((origin.scheme,origin.netloc,uri.path,uri.query,""))
+                    if public_base:
+                        child.text=public_base+"/local-resource"+uri.path+("?" + uri.query if uri.query else "")
+                    else:
+                        child.text=urlunsplit((origin.scheme,origin.netloc,uri.path,uri.query,""))
     values["Result"]=ET.tostring(didl,encoding="unicode")
     return values
 
@@ -129,7 +134,7 @@ def browse(object_id,flag,start,requested,base,local_base=None):
         local_id=object_id.split(":",1)[1]
         if local_id=="0" and flag=="BrowseMetadata":
             folder(root,"local:0","0","Local media");total=1
-        else:return local_browse(local_id,flag,start,count,local_base)
+        else:return local_browse(local_id,flag,start,count,local_base,base)
     elif object_id=="0":
         if flag=="BrowseMetadata": folder(root,"0","-1","Nomad Pi");total=1
         else:
@@ -222,6 +227,28 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/device.xml": self.respond(description(self.server.name,self.server.udn));return
             if path=="/ContentDirectory.xml": self.respond(scpd(CD_ACTIONS));return
             if path=="/ConnectionManager.xml": self.respond(scpd(CM_ACTIONS));return
+            if path.startswith("/local-resource/"):
+                if not self.server.local_base:self.send_error(404);return
+                resource=path.removeprefix("/local-resource")
+                if not re.fullmatch(r"/(?:MediaItems|AlbumArt|Resized|Thumbnails|Captions)/[A-Za-z0-9_./-]{1,512}",resource) or ".." in resource.split("/"):
+                    self.send_error(404);return
+                if not self.server.streams.acquire(blocking=False):self.send_error(503);return
+                try:
+                    query=urlsplit(self.path).query
+                    if len(query)>1024:self.send_error(400);return
+                    headers={k:self.headers[k] for k in ("Range","getcontentFeatures.dlna.org","transferMode.dlna.org") if self.headers.get(k)}
+                    request=urllib.request.Request(self.server.local_base+resource+("?" + query if query else ""),headers=headers,method=self.command)
+                    try:r=urllib.request.build_opener(urllib.request.ProxyHandler({}),plex.NoRedirect()).open(request,timeout=30)
+                    except urllib.error.HTTPError as exc:r=exc
+                    with r:
+                        self.send_response(r.code)
+                        for key in ("Content-Type","Content-Length","Content-Range","Accept-Ranges","contentFeatures.dlna.org","transferMode.dlna.org"):
+                            if r.headers.get(key):self.send_header(key,r.headers[key])
+                        self.send_header("Connection","close");self.end_headers()
+                        if self.command=="GET":
+                            while block:=r.read(256*1024):self.wfile.write(block)
+                finally:self.server.streams.release()
+                return
             match=re.fullmatch(r"/media/(\d+)/(\d+)",path)
             if not match:self.send_error(404);return
             if not self.server.streams.acquire(blocking=False):self.send_error(503);return
@@ -270,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             LOG.exception("UPnP SOAP request failed");self.respond(soap_fault(),status=500)
 
-def ssdp(bind,network,base,udn,stop):
+def ssdp(bind,network,base,udn,stop,ready=None):
     identities=["upnp:rootdevice",udn,DEVICE,CD,CM]
     def usn(st):return udn if st==udn else udn+"::"+st
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM,socket.IPPROTO_UDP) as sock:
@@ -280,6 +307,7 @@ def ssdp(bind,network,base,udn,stop):
         sock.setsockopt(socket.IPPROTO_IP,socket.IP_MULTICAST_IF,socket.inet_aton(bind))
         sock.setsockopt(socket.IPPROTO_IP,socket.IP_MULTICAST_TTL,1)
         sock.settimeout(1)
+        if ready is not None:ready.set()
         def notify(alive):
             for st in identities:
                 lines=["NOTIFY * HTTP/1.1",f"HOST: {GROUP}:1900",f"NT: {st}",f"NTS: ssdp:{'alive' if alive else 'byebye'}",f"USN: {usn(st)}"]
@@ -323,5 +351,66 @@ def main():
         try:server.serve_forever(poll_interval=.5)
         except KeyboardInterrupt:pass
         finally:stop.set();t.join(timeout=3)
+
+# Managed by the Nomad process, not a second systemd application service.
+MANAGED_CONFIG=Path.home()/".config/nomad-pi/upnp.json"
+class ManagedGateway:
+    def __init__(self):
+        self.lock=threading.RLock()
+        self.server=None;self.stop_event=None;self.http_thread=None;self.ssdp_thread=None
+        self.last_error=""
+    def status(self):
+        with self.lock:
+            running=bool(self.server and self.http_thread and self.http_thread.is_alive() and self.ssdp_thread and self.ssdp_thread.is_alive())
+            return {"configured":MANAGED_CONFIG.is_file(),"enabled":running,"service":"Nomad UPnP","friendly_name":"Nomad Pi",
+                "port":self.server.server_port if self.server else 8769,
+                "url":self.server.base+"/device.xml" if self.server else "",
+                "message":"Unified local and Plex library" if running else self.last_error or "Unified UPnP disabled"}
+    def ensure(self):
+        with self.lock:
+            if not MANAGED_CONFIG.is_file():
+                if self.server:self.stop()
+                return
+            if self.status()["enabled"]:return
+            self.stop()
+            try:
+                config=json.loads(MANAGED_CONFIG.read_text())
+                bind=str(ipaddress.IPv4Address(config["bind"]))
+                net=ipaddress.IPv4Network(config["network"],strict=True)
+                if not ipaddress.IPv4Address(bind).is_private or ipaddress.IPv4Address(bind).is_loopback or ipaddress.IPv4Address(bind) not in net or net.prefixlen<16:
+                    raise ValueError("Invalid private LAN configuration")
+                port=int(config.get("port",8769))
+                if not 1024<=port<=65535:raise ValueError("Invalid UPnP port")
+                local_base="http://127.0.0.1:8200"
+                local_browse("0","BrowseDirectChildren",0,1,local_base)
+                server=Server((bind,port),Handler)
+                self.server=server
+                server.base=f"http://{bind}:{server.server_port}";server.network=net;server.name="Nomad Pi"
+                server.local_base=local_base
+                server.udn="uuid:"+str(uuid.uuid5(uuid.NAMESPACE_DNS,socket.gethostname()+":"+str(port)+":nomad-plex"))
+                self.stop_event=threading.Event();ready=threading.Event()
+                def discovery():
+                    try:ssdp(bind,net,server.base,server.udn,self.stop_event,ready)
+                    except OSError:LOG.exception("Managed UPnP SSDP failed")
+                self.http_thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.25},daemon=True)
+                self.ssdp_thread=threading.Thread(target=discovery,daemon=True)
+                self.http_thread.start();self.ssdp_thread.start()
+                if not ready.wait(3):raise RuntimeError("SSDP listener did not initialise")
+                self.last_error=""
+                LOG.info("Nomad unified UPnP listening at %s",server.base)
+            except Exception as exc:
+                self.last_error=str(exc);LOG.warning("Unified UPnP not started: %s",exc)
+                self.stop()
+    def stop(self):
+        with self.lock:
+            if self.stop_event:self.stop_event.set()
+            if self.server:
+                if self.http_thread and self.http_thread.is_alive():self.server.shutdown()
+                self.server.server_close()
+            if self.http_thread:self.http_thread.join(timeout=2)
+            if self.ssdp_thread:self.ssdp_thread.join(timeout=3)
+            self.server=None;self.stop_event=None;self.http_thread=None;self.ssdp_thread=None
+
+managed=ManagedGateway()
 
 if __name__=="__main__":main()

@@ -208,6 +208,8 @@ def _run_startup_tasks():
                       id='cedar_session_reaper', max_instances=1, coalesce=True, replace_existing=True)
     from app.routers import plex_provider
     scheduler.add_job(plex_provider._prune,'interval',seconds=30,id='plex_session_reaper',max_instances=1,coalesce=True,replace_existing=True)
+    from app.services.plex_dlna import managed as upnp
+    scheduler.add_job(upnp.ensure,'interval',seconds=15,id='nomad_upnp',max_instances=1,coalesce=True,replace_existing=True)
     scheduler.start()
     logger.info("Background scheduler started")
 
@@ -282,6 +284,8 @@ async def lifespan(app):
         yield
     finally:
         scheduler.shutdown(wait=True)
+        from app.services.plex_dlna import managed as upnp
+        upnp.stop()
         playback.reap_cedar_sessions(shutdown=True)
         plex_provider.shutdown_transcodes()
         ingest.stop_ingest_service()

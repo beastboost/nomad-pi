@@ -2126,6 +2126,10 @@ def delete_tailscale_auth_key(admin: dict = Depends(get_current_admin)):
 @router.get("/dlna/info")
 def get_dlna_info(user_id: int = Depends(get_current_user_id)):
     """Get DLNA server information"""
+    from app.services.plex_dlna import managed
+    unified = managed.status()
+    if unified["configured"]:
+        return unified
     if platform.system() != "Linux":
         return {"enabled": False, "message": "DLNA only available on Linux"}
     
@@ -2171,6 +2175,8 @@ def get_dlna_status(user_id: int = Depends(get_current_user_id)):
 
     import glob
     diagnostics = {}
+    from app.services.plex_dlna import managed
+    diagnostics["unified_gateway"] = managed.status()
 
     # Check if service is running
     try:
