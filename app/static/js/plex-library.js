@@ -42,10 +42,15 @@
             }
         }catch(e){root.remove();}
     }
+    let loading=0;
     const oldLoad=loadLibrary;
-    loadLibrary=async function(...args){const result=await oldLoad.apply(this,args);await addPlex();return result;};
+    loadLibrary=async function(...args){
+        loading++;
+        try{const result=await oldLoad.apply(this,args);if(S.screen==='library')await addPlex();return result;}
+        finally{loading--;}
+    };
     const oldRender=renderLibItems;
-    renderLibItems=function(...args){const result=oldRender.apply(this,args);if(S.screen==='library')addPlex();return result;};
+    renderLibItems=function(...args){const result=oldRender.apply(this,args);if(!loading&&S.screen==='library')addPlex();return result;};
     const oldHome=loadHome;
     loadHome=async function(...args){
         const result=await oldHome.apply(this,args);
