@@ -17,7 +17,7 @@ from app.routers.auth import get_current_user_id
 from app.routers import media
 from app.services.offline_sync import (
     OfflineSyncManager, OfflineSyncStore, QUALITY,
-    native_source_identity, native_space_required, native_timeline_supported,
+    native_source_identity, native_space_required, native_timeline_supported, native_client_supported,
 )
 from app.routers import playback_core as core
 from app.services.playback.planner import PlaybackMode
@@ -263,8 +263,9 @@ def prepare_native_timeline(
         source = probe_media(source_path)
     except (ProbeError, OSError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not native_timeline_supported(source):
-        raise HTTPException(status_code=422, detail="Full timeline currently requires 8-bit H.264 up to 1080p")
+    client = core._client_capabilities(core.ClientCapabilitiesRequest(**caps))
+    if not native_timeline_supported(source) or not native_client_supported(source, client):
+        raise HTTPException(status_code=422, detail="Full timeline requires client-compatible 8-bit H.264 or HEVC Main up to 1080p")
 
     job = get_or_prepare_native_copy(user_id, old.path, source_path, source)
     if job.status != "ready":
@@ -272,7 +273,9 @@ def prepare_native_timeline(
 
     new_metadata = copy.deepcopy(metadata)
     new_metadata["native_copy_id"] = job.id
-    new_metadata["target"] = {"container": "mp4", "video_codec": "h264", "audio_codec": "aac"}
+    new_metadata["target"] = {"container": "mp4",
+                              "video_codec": "hevc" if source.video_codec in {"hevc", "h265"} else "h264",
+                              "audio_codec": "aac" if source.has_audio else None}
     position = min(float(request.position), max(0.0, float(source.duration) - 0.5))
     session = core.session_store.create(
         user_id=user_id, path=old.path, mode=PlaybackMode.DIRECT_PLAY.value,

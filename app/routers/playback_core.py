@@ -219,26 +219,25 @@ def start_playback(
 ):
     """Create a persistent playback session and return a playable URL."""
     fs_path, source = _resolve_and_probe(request.path)
-    plan = planner.plan(source, _client_capabilities(request.capabilities))
-    if plan.mode == PlaybackMode.UNSUPPORTED:
-        raise HTTPException(status_code=422, detail={
-            "message": "No viable playback path for this client",
-            "reasons": list(plan.reasons),
-        })
-
+    caps = _client_capabilities(request.capabilities)
+    plan = planner.plan(source, caps)
     metadata = _metadata_for_session(source, plan, request.capabilities)
     if (request.prefer_seekable
             and request.audio_track is None and request.subtitle_track is None
             and (request.quality or "auto") in {"auto", "original"}
-            and plan.mode in {PlaybackMode.REMUX, PlaybackMode.TRANSCODE_AUDIO}
+            and plan.mode != PlaybackMode.DIRECT_PLAY
             and not (_policy and _policy.get("enabled")
                      and not _policy.get("allow_offline_sync", True))):
         from app.routers.playback_offline import get_or_prepare_native_copy
-        from app.services.offline_sync import native_timeline_supported
-        caps = _client_capabilities(request.capabilities)
-        if (native_timeline_supported(source)
-                and "mp4" in caps.containers and "h264" in caps.video_codecs
-                and "aac" in caps.audio_codecs):
+        from app.services.offline_sync import native_timeline_supported, native_client_supported
+        from app.services.playback.compat import BrowserPlaybackPlanner
+        # The lite planner rejects live HEVC HLS even when video copy is
+        # sufficient. A completed MP4 is not a live transcode: consult the
+        # ordinary browser planner ONLY for this finite, copy-only path.
+        copy_plan = BrowserPlaybackPlanner().plan(source, caps)
+        if (copy_plan.mode in {PlaybackMode.REMUX, PlaybackMode.TRANSCODE_AUDIO}
+                and native_timeline_supported(source)
+                and native_client_supported(source, caps)):
             job = get_or_prepare_native_copy(user_id, request.path, fs_path, source)
             if job.status != "ready":
                 # Do not spawn an EVENT HLS stream while preparing the MP4.
@@ -248,11 +247,18 @@ def start_playback(
             plan = PlaybackPlan(
                 mode=PlaybackMode.DIRECT_PLAY,
                 reasons=("Prepared finite MP4 timeline for native seeking",),
-                target_container="mp4", target_video_codec="h264",
+                target_container="mp4",
+                target_video_codec="hevc" if source.video_codec in {"hevc", "h265"} else "h264",
                 target_audio_codec="aac" if source.has_audio else None,
             )
             metadata = _metadata_for_session(source, plan, request.capabilities)
             metadata["native_copy_id"] = job.id
+
+    if plan.mode == PlaybackMode.UNSUPPORTED:
+        raise HTTPException(status_code=422, detail={
+            "message": "No viable playback path for this client",
+            "reasons": list(plan.reasons),
+        })
 
     session = session_store.create(
         user_id=user_id,

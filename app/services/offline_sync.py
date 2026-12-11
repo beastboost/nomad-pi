@@ -43,11 +43,28 @@ def native_source_identity(path: str) -> dict:
 
 
 def native_timeline_supported(probe: MediaProbe) -> bool:
-    return bool(probe.video_codec in {"h264", "avc"}
-                and probe.pixel_format in {"yuv420p", "yuvj420p", "nv12"}
+    codec = probe.video_codec
+    profile = str(probe.video_profile or "").lower()
+    safe_video = (
+        (codec in {"h264", "avc"} and probe.pixel_format in {"yuv420p", "yuvj420p", "nv12"}
+         and "high 10" not in profile and "high10" not in profile)
+        or (codec in {"hevc", "h265"} and profile == "main"
+            and probe.pixel_format == "yuv420p")
+    )
+    return bool(safe_video
                 and probe.width and probe.height
                 and probe.width <= 1920 and probe.height <= 1080
                 and probe.duration and probe.duration > 0)
+
+
+def native_client_supported(probe: MediaProbe, caps) -> bool:
+    # Do not bypass codec or quality caps when opting out of live HLS.
+    aliases = {"hevc", "h265"} if probe.video_codec in {"hevc", "h265"} else {"h264", "avc"}
+    return bool("mp4" in caps.containers and "aac" in caps.audio_codecs
+                and aliases.intersection(caps.video_codecs)
+                and (not caps.max_width or (probe.width or 0) <= caps.max_width)
+                and (not caps.max_height or (probe.height or 0) <= caps.max_height)
+                and (not caps.max_bitrate or (probe.bitrate is not None and probe.bitrate <= caps.max_bitrate)))
 
 
 def native_space_required(path: str, duration: float) -> int:
@@ -335,6 +352,8 @@ class OfflineSyncManager:
             native_base = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
                            "-i", job.source_fs_path, "-map", "0:v:0",
                            "-map", "0:a:0?", "-sn", "-dn", "-c:v", "copy"]
+            if probe.video_codec in {"hevc", "h265"}:
+                native_base += ["-tag:v", "hvc1"]
             if probe.audio_codec in {None, "aac"}:
                 return [("copy", native_base + ["-c:a", "copy"] + progress)]
             return [("audio", native_base + ["-c:a", "aac", "-profile:a", "aac_low",

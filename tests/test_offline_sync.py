@@ -189,3 +189,27 @@ def test_native_timeline_aac_is_fast_stream_copy(tmp_path):
     assert cmd[cmd.index("-c:a") + 1] == "copy"
     assert "-ac" not in cmd
     assert cmd[cmd.index("-movflags") + 1] == "+faststart"
+
+
+def test_native_hevc_main_copies_and_retags(tmp_path):
+    from app.services.offline_sync import native_timeline_supported, native_client_supported
+    from app.services.playback.planner import ClientCapabilities
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    source = tmp_path / "movie.mkv"
+    source.touch()
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    probe = MediaProbe(container="mkv", video_codec="hevc", video_profile="Main",
+                       audio_codec="aac", pixel_format="yuv420p", width=1918, height=802,
+                       duration=6272, bitrate=2025188)
+    assert native_timeline_supported(probe)
+    caps = ClientCapabilities.from_values(containers=["mp4"], video_codecs=["hevc"], audio_codecs=["aac"])
+    assert native_client_supported(probe, caps)
+    assert not native_client_supported(probe, ClientCapabilities.from_values(containers=["mp4"], video_codecs=["h264"], audio_codecs=["aac"]))
+    assert not native_client_supported(probe, ClientCapabilities.from_values(containers=["mp4"], video_codecs=["hevc"], audio_codecs=["aac"], max_width=1280))
+    _, cmd = manager._commands(job, probe, tmp_path / "native.mp4")[0]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert cmd[cmd.index("-tag:v") + 1] == "hvc1"
+    assert cmd[cmd.index("-movflags") + 1] == "+faststart"
