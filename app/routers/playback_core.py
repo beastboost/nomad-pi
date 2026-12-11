@@ -184,6 +184,7 @@ def _ensure_hls(session: PlaybackSession, fs_path: Optional[str] = None) -> Path
         mode=session.mode,
         target_video_codec=target.get("video_codec"),
         target_audio_codec=target.get("audio_codec"),
+        source_video_codec=source.get("video_codec"),
         source_width=source.get("width"),
         source_height=source.get("height"),
         max_width=caps.get("max_width"),
@@ -411,6 +412,11 @@ def stream_direct_media(session_id: str, request: Request, ticket: str = Query(.
         raise HTTPException(status_code=404, detail="Playback source not found")
     if not os.path.isfile(fs_path):
         raise HTTPException(status_code=404, detail="Playback source not found")
+
+    if (session.metadata or {}).get("native_copy_id"):
+        # Resolve the user-scoped prepared copy, never a client-supplied path.
+        from app.routers.playback_offline import resolve_native_timeline
+        fs_path = resolve_native_timeline(session, fs_path)
 
     size = os.path.getsize(fs_path)
     media_type = mimetypes.guess_type(fs_path)[0] or "application/octet-stream"

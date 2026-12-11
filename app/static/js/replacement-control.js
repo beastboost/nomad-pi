@@ -98,19 +98,36 @@
         if (!video || Core.current !== current) return;
         destroyHls(current);
         video.pause();
-        video.src = current.url;
-        video.load();
         const seekTo = Math.max(0, Number(absolute || 0));
-        if (seekTo > 0) {
-            await new Promise(resolve => {
-                const seek = () => {
-                    try { video.currentTime = seekTo; } catch {}
+        await new Promise((resolve, reject) => {
+            let timer;
+            const cleanup = () => {
+                clearTimeout(timer);
+                video.removeEventListener('loadedmetadata', ready);
+                video.removeEventListener('error', failed);
+            };
+            const ready = () => {
+                cleanup();
+                if (Core.current !== current || V?.el !== video) {
+                    reject(new Error('Playback changed during attachment'));
+                    return;
+                }
+                try {
+                    if (seekTo > 0) video.currentTime = Math.min(seekTo, Math.max(0, (video.duration || seekTo) - 0.5));
                     resolve();
-                };
-                if (video.readyState >= 1) seek();
-                else video.addEventListener('loadedmetadata', seek, { once: true });
-            });
-        }
+                } catch (err) { reject(err); }
+            };
+            const failed = () => {
+                cleanup();
+                reject(new Error('Direct video could not be loaded'));
+            };
+            video.addEventListener('loadedmetadata', ready, { once: true });
+            video.addEventListener('error', failed, { once: true });
+            timer = setTimeout(failed, 20000);
+            video.src = current.url;
+            video.load();
+            if (video.readyState >= 1) ready();
+        });
         if (autoplay) video.play().catch(() => {});
     }
 
@@ -131,7 +148,7 @@
         current.url = result.playback.url;
         current.offset = current.type === 'hls' ? Number(result.source_offset ?? absolute ?? 0) : 0;
         current.sourceDuration = Number(result.session.duration || current.sourceDuration || 0);
-        current.audioTrack = result.session.audio_track ?? current.audioTrack ?? null;
+        current.audioTrack = result.session.audio_track ?? null;
         current.subtitleTrack = result.session.subtitle_track ?? null;
         current.quality = result.session.quality || current.quality || 'auto';
 

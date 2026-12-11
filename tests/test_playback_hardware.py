@@ -127,3 +127,29 @@ def test_image_subtitle_cannot_be_burned_without_video_transcode(tmp_path):
             target_audio_codec=None,
             subtitle_stream_index=4,
         )
+
+
+def test_local_h264_ts_keeps_video_and_downmixes(monkeypatch, tmp_path):
+    monkeypatch.delenv("NOMAD_LOCAL_H264_TS", raising=False)
+    source = tmp_path / "movie.mkv"
+    source.touch()
+    cmd = build_hls_command(source_path=str(source), output_dir=tmp_path,
+                            mode="remux", target_video_codec=None,
+                            target_audio_codec=None, source_video_codec="h264")
+    assert _arg_after(cmd, "-hls_segment_type") == "mpegts"
+    assert _arg_after(cmd, "-c:v") == "copy"
+    assert _arg_after(cmd, "-c:a") == "aac"
+    assert _arg_after(cmd, "-ac") == "2"
+    assert "-hls_fmp4_init_filename" not in cmd
+    monkeypatch.setenv("NOMAD_LOCAL_H264_TS", "0")
+    cmd = build_hls_command(source_path=str(source), output_dir=tmp_path,
+                            mode="remux", target_video_codec=None,
+                            target_audio_codec=None, source_video_codec="h264")
+    assert _arg_after(cmd, "-hls_segment_type") == "fmp4"
+
+
+def test_remote_h264_keeps_fmp4(tmp_path):
+    cmd = build_hls_command(source_path="https://example.invalid/movie.mkv", output_dir=tmp_path,
+                            mode="remux", target_video_codec=None,
+                            target_audio_codec=None, source_video_codec="h264")
+    assert _arg_after(cmd, "-hls_segment_type") == "fmp4"

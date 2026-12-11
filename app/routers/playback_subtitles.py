@@ -102,6 +102,7 @@ def switch_burned_subtitle(
     fs_path = _resolve(old.path)
     tracks = _tracks(fs_path)
     metadata = copy.deepcopy(old.metadata or {})
+    metadata.pop("native_copy_id", None)
     caps = _capabilities(metadata)
     position = max(0.0, float(request.position or 0))
     selected_audio = _selected_audio(tracks, old.audio_track)

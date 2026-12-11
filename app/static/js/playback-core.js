@@ -224,8 +224,10 @@
         const video = V?.el;
         if (!video || !current || Core.current !== current) return;
         if (nativeHlsSupported(video)) {
-            video.src = current.url;
-            video.load();
+            if (video.getAttribute('src') !== current.url) {
+                video.src = current.url;
+                video.load();
+            }
             if (autoplay) video.play().catch(() => {});
             return;
         }
@@ -313,7 +315,9 @@
                 mode: result.plan?.mode,
                 quality: result.session?.quality || 'auto',
                 url: result.playback.url,
-                offset: isHls ? Math.max(0, Number(at) || 0) : 0,
+                offset: isHls ? Math.max(0, Number(result.session?.position ?? at) || 0) : 0,
+                audioTrack: result.session?.audio_track ?? null,
+                subtitleTrack: result.session?.subtitle_track ?? null,
                 sourceDuration: sourceDuration > 0 && isFinite(sourceDuration) ? sourceDuration : 0,
                 hls: null,
                 heartbeatTimer: null,
@@ -372,6 +376,7 @@
 
     if (legacyUpdateScrub) {
         updateScrub = function nomadUpdateScrub() {
+            if (Core.touchScrubbing || Core.seeking) return;
             const current = Core.current;
             const v = V?.el;
             const total = absoluteDuration();
@@ -417,6 +422,8 @@
                 device_id: deviceId(),
                 quality: current.quality || 'auto',
                 position: Math.max(0, Number(target) || 0),
+                audio_track: current.audioTrack ?? null,
+                subtitle_track: current.subtitleTrack ?? null,
             }),
         });
         const newId = result.session?.id;
@@ -434,7 +441,7 @@
         current.mode = result.plan?.mode || current.mode;
         current.quality = result.session?.quality || current.quality || 'auto';
         current.url = result.playback.url;
-        current.offset = Math.max(0, Number(target) || 0);
+        current.offset = Math.max(0, Number(result.session?.position ?? target) || 0);
         const duration = Number(result.session?.duration || result.plan?.source?.duration || 0);
         if (duration > 0 && isFinite(duration)) current.sourceDuration = duration;
         V.url = current.url;
@@ -459,7 +466,9 @@
             // available, then retire the old FFmpeg job after handover. This
             // avoids same-session terminate/restart races and preserves playback
             // if preparing the seek target fails.
-            if (current.mode === 'remux' || current.mode === 'transcode_audio') {
+            if ((current.mode === 'remux' || current.mode === 'transcode_audio')
+                && current.audioTrack == null && current.subtitleTrack == null
+                && ['auto', 'original'].includes(current.quality || 'auto')) {
                 await replacementSeek(current, target, wasPlaying);
                 return;
             }
@@ -482,22 +491,199 @@
             toast(`Could not seek: ${err?.message || err}`, 'error', 7000);
         } finally {
             Core.seeking = false;
+            updateScrub();
         }
     }
 
     const scrubber = $('#player-scrubber');
+    let gesture = null;
+    let lastTouch = 0;
+
+    function canSeek() {
+        return Boolean(Core.current && V?.el && absoluteDuration() > 0);
+    }
+
+    function boundedTarget(target) {
+        return Math.max(0, Math.min(Math.max(0, absoluteDuration() - 0.5), target));
+    }
+
+    function scrubTarget(clientX) {
+        const track = $('#player-scrubber .scrub-track');
+        const rect = track?.getBoundingClientRect();
+        if (!rect?.width) return null;
+        return boundedTarget((clientX - rect.left) / rect.width * absoluteDuration());
+    }
+
+    function previewSeek(target) {
+        const total = absoluteDuration();
+        if (!total || target == null) return;
+        const pct = target / total * 100;
+        $('#player-fill').style.width = pct + '%';
+        $('#player-knob').style.left = pct + '%';
+        $('#player-elapsed').textContent = fmtTime(target);
+        $('#player-remaining').textContent = '-' + fmtTime(Math.max(0, total - target));
+    }
+
+    function seekAbsolute(target) {
+        if (!canSeek() || Core.seeking || !Number.isFinite(target)) return;
+        target = boundedTarget(target);
+        if (Core.current.type === 'hls') return seekHls(target);
+        V.el.currentTime = target;
+        updateScrub();
+    }
+
     if (scrubber) {
-        scrubber.addEventListener('click', (event) => {
-            const current = Core.current;
-            const video = V?.el;
-            const total = absoluteDuration();
-            if (!current || current.type !== 'hls' || !video || total <= 0) return;
+        scrubber.style.touchAction = 'none';
+        scrubber.addEventListener('touchstart', event => {
+            if (!canSeek() || Core.seeking || event.touches.length !== 1) return;
+            const target = scrubTarget(event.touches[0].clientX);
+            if (target == null) return;
             event.preventDefault();
             event.stopImmediatePropagation();
-            const track = $('#player-scrubber .scrub-track');
-            const rect = track.getBoundingClientRect();
-            const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-            seekHls(total * fraction);
+            gesture = { current: Core.current, id: Core.current.id,
+                        touch: event.touches[0].identifier, target };
+            Core.touchScrubbing = true;
+            previewSeek(target);
+        }, { capture: true, passive: false });
+        scrubber.addEventListener('touchmove', event => {
+            if (!gesture) return;
+            const touch = Array.from(event.touches).find(t => t.identifier === gesture.touch);
+            if (!touch) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            const target = scrubTarget(touch.clientX);
+            if (target != null) {
+                gesture.target = target;
+                previewSeek(target);
+            }
+        }, { capture: true, passive: false });
+        scrubber.addEventListener('touchend', event => {
+            if (!gesture) return;
+            const touch = Array.from(event.changedTouches).find(t => t.identifier === gesture.touch);
+            if (!touch) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            const done = gesture;
+            gesture = null;
+            Core.touchScrubbing = false;
+            lastTouch = Date.now();
+            if (Core.current === done.current && Core.current.id === done.id) {
+                seekAbsolute(scrubTarget(touch.clientX) ?? done.target);
+            }
+            updateScrub();
+        }, { capture: true, passive: false });
+        scrubber.addEventListener('touchcancel', () => {
+            gesture = null;
+            Core.touchScrubbing = false;
+            updateScrub();
+        }, true);
+        scrubber.addEventListener('click', event => {
+            if (!canSeek()) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if (Date.now() - lastTouch < 750 || Core.seeking) return;
+            const target = scrubTarget(event.clientX);
+            if (target != null) seekAbsolute(target);
         }, true);
     }
+
+    // Capture before the legacy controls, which only know the current HLS window.
+    for (const [selector, delta] of [['#player-back15', -15], ['#player-fwd30', 30]]) {
+        $(selector)?.addEventListener('click', event => {
+            if (!canSeek()) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            seekAbsolute(absolutePosition() + delta);
+        }, true);
+    }
+
+    // An explicit, reusable prepared MP4 gives native iOS a real VOD timeline.
+    // The normal fast HLS path stays available throughout preparation.
+    const full = $('#player-full');
+    if (full?.parentElement) {
+        const button = document.createElement('button');
+        button.className = 'btn';
+        button.type = 'button';
+        button.textContent = 'Full timeline';
+        button.title = 'Prepare a seekable MP4 for native fullscreen (uses disk space)';
+        full.parentElement.insertBefore(button, full);
+        let preparing = false;
+        button.addEventListener('click', async () => {
+            const current = Core.current;
+            const video = V?.el;
+            if (preparing || Core.seeking || !current || !video) return;
+            if (current.type === 'direct') {
+                toast('This video already has a full native timeline.', 'info', 3000);
+                return;
+            }
+            const id = current.id;
+            const stillCurrent = () => Core.current === current && current.id === id;
+            const endpoint = '/playback/sessions/' + encodeURIComponent(id) + '/native-timeline';
+            const request = () => api(endpoint, {
+                method: 'POST',
+                body: JSON.stringify({ position: absolutePosition() }),
+            });
+            preparing = true;
+            button.disabled = true;
+            button.textContent = 'Preparing…';
+            try {
+                let result = await request();
+                if (!result.playback) {
+                    toast('Preparing a seekable MP4. You can keep watching; the prepared copy is reusable.', 'info', 6000);
+                    const jobId = result.job?.id;
+                    if (!jobId) throw new Error('Preparation did not return a job');
+                    while (stillCurrent()) {
+                        await new Promise(resolve => setTimeout(resolve, 2000));
+                        if (!stillCurrent()) return;
+                        const status = await api('/playback/offline/' + encodeURIComponent(jobId));
+                        const job = status.job;
+                        if (!job) throw new Error('Preparation job not found');
+                        button.textContent = Math.round(Number(job.progress || 0)) + '%';
+                        if (['failed', 'cancelled', 'deleted'].includes(job.status)) {
+                            throw new Error(job.error || 'Preparation ' + job.status);
+                        }
+                        if (job.status === 'ready' && job.ready) {
+                            result = await request();
+                            break;
+                        }
+                    }
+                }
+                if (!stillCurrent()) {
+                    if (result.playback && result.session?.id) retireSession(result.session.id);
+                    return;
+                }
+                if (!result.playback) throw new Error('Prepared video is not ready');
+                const absolute = absolutePosition();
+                const wasPlaying = !video.paused;
+                Core.seeking = true;
+                const old = { ...current };
+                try {
+                    await Core.applyReplacement(result, { absolute, autoplay: wasPlaying });
+                } catch (err) {
+                    retireSession(result.session.id);
+                    if (Core.current === current && current.id === result.session.id) {
+                        Object.assign(current, old);
+                        current.hls = null;
+                        V.url = old.url;
+                        V.nomadPlaybackSession = old.id;
+                        V.nomadOffset = old.offset;
+                        await attachHls(current, wasPlaying);
+                    }
+                    throw err;
+                } finally {
+                    Core.seeking = false;
+                    updateScrub();
+                }
+                retireSession(id);
+                toast('Full native timeline ready. Open fullscreen to seek anywhere.', 'success', 5000);
+            } catch (err) {
+                toast(err?.message || 'Could not prepare full timeline', 'error', 7000);
+            } finally {
+                preparing = false;
+                button.disabled = false;
+                button.textContent = 'Full timeline';
+            }
+        });
+    }
+
 })();

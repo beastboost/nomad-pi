@@ -118,3 +118,24 @@ def test_retry_only_requeues_failed_or_cancelled(tmp_path):
     assert retried.status == "queued"
     assert retried.progress == 0
     assert retried.error is None
+
+
+def test_native_timeline_never_encodes_video(tmp_path):
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    source = tmp_path / "movie.mkv"
+    source.touch()
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    probe = MediaProbe(container="mkv", video_codec="h264", audio_codec="ac3",
+                       pixel_format="yuv420p", width=1920, height=1080, duration=120)
+    commands = manager._commands(job, probe, tmp_path / "native.mp4")
+    assert len(commands) == 1
+    _, cmd = commands[0]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert cmd[cmd.index("-ac") + 1] == "2"
+    assert cmd[cmd.index("-movflags") + 1] == "+faststart"
+    incompatible = MediaProbe(container="mkv", video_codec="hevc",
+                              pixel_format="yuv420p", width=1920, height=1080, duration=120)
+    assert manager._commands(job, incompatible, tmp_path / "native.mp4") == []

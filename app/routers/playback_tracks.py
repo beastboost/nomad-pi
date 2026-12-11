@@ -182,6 +182,7 @@ def switch_audio_track(
         raise HTTPException(status_code=404, detail="Audio stream not found")
 
     metadata = copy.deepcopy(old.metadata or {})
+    metadata.pop("native_copy_id", None)
     caps = metadata.get("capabilities") or {}
     target = metadata.setdefault("target", {})
     audio_codec = str(selected.get("codec") or "").lower()

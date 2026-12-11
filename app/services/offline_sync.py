@@ -29,10 +29,31 @@ from app.services.playback.probe import MediaProbe, ProbeError, probe_media
 
 QUALITY = {
     "original": {"label": "Original", "max_width": None, "max_height": None, "bitrate": None},
+    "native-timeline": {"label": "Full native timeline", "max_width": None, "max_height": None, "bitrate": None},
     "1080p": {"label": "1080p", "max_width": 1920, "max_height": 1080, "bitrate": 8_000_000},
     "720p": {"label": "720p", "max_width": 1280, "max_height": 720, "bitrate": 4_000_000},
     "480p": {"label": "480p", "max_width": 854, "max_height": 480, "bitrate": 2_000_000},
 }
+
+
+def native_source_identity(path: str) -> dict:
+    st = os.stat(path)
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "dev": st.st_dev, "ino": st.st_ino}
+
+
+def native_timeline_supported(probe: MediaProbe) -> bool:
+    return bool(probe.video_codec in {"h264", "avc"}
+                and probe.pixel_format in {"yuv420p", "yuvj420p", "nv12"}
+                and probe.width and probe.height
+                and probe.width <= 1920 and probe.height <= 1080
+                and probe.duration and probe.duration > 0)
+
+
+def native_space_required(path: str, duration: float) -> int:
+    # Upper estimate: all source bytes plus replacement stereo AAC,
+    # container overhead and 256 MiB of free-space headroom.
+    return int(os.stat(path).st_size * 1.10 + max(0, duration) * 24000 + 256 * 1024 ** 2)
 
 
 def _now() -> str:
@@ -247,6 +268,7 @@ class OfflineSyncManager:
         self._threads: Dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
         self._dispatcher_started = False
+        self._native_lock = threading.Lock()
 
     def start_dispatcher(self):
         with self._lock:
@@ -304,6 +326,14 @@ class OfflineSyncManager:
         source_copyable = probe.video_codec == "h264" and (probe.audio_codec in {None, "aac"}) and scale is None
         base = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-y", "-i", job.source_fs_path, "-map", "0:v:0?", "-map", "0:a:0?", "-map", "0:s?", "-sn"]
         progress = ["-progress", "pipe:1", "-nostats", "-movflags", "+faststart", str(output)]
+        if job.quality == "native-timeline":
+            if not native_timeline_supported(probe):
+                return []
+            # No video encoder fallback: this optional preparation is a remux
+            # plus stereo AAC, not a silent CPU-intensive video conversion.
+            return [("copy", base + ["-c:v", "copy", "-c:a", "aac",
+                    "-profile:a", "aac_low", "-ac", "2", "-ar", "48000",
+                    "-b:a", "192k"] + progress)]
         if source_copyable:
             return [("copy", base + ["-c:v", "copy", "-c:a", "copy"] + progress)]
 
@@ -321,6 +351,7 @@ class OfflineSyncManager:
         return commands
 
     def _run_job(self, job_id: str):
+        native_locked = False
         try:
             job = self.store.get(job_id)
             if not job or job.status != "queued":
@@ -333,6 +364,18 @@ class OfflineSyncManager:
             except ProbeError as exc:
                 self.store.update(job.id, status="failed", error=str(exc))
                 return
+            if job.quality == "native-timeline":
+                native_locked = self._native_lock.acquire(blocking=False)
+                if not native_locked:
+                    self.store.update(job.id, status="failed", error="Another full timeline is being prepared; retry later")
+                    return
+                if (not native_timeline_supported(probe)
+                        or job.metadata.get("native_source") != native_source_identity(job.source_fs_path)):
+                    self.store.update(job.id, status="failed", error="Unsupported or changed source media")
+                    return
+                if shutil.disk_usage(self.root).free < native_space_required(job.source_fs_path, float(probe.duration)):
+                    self.store.update(job.id, status="failed", error="Not enough free disk space for a full timeline")
+                    return
             output, output_name = self._output(job)
             try:
                 output.unlink(missing_ok=True)
@@ -373,11 +416,15 @@ class OfflineSyncManager:
                     with self._lock:
                         self._processes.pop(job.id, None)
                 current = self.store.get(job.id)
-                if current and current.status == "cancelled":
+                if current and current.status in {"cancelled", "deleted"}:
                     try: output.unlink(missing_ok=True)
                     except OSError: pass
                     return
                 if rc == 0 and output.is_file() and output.stat().st_size > 0:
+                    if job.quality == "native-timeline" and job.metadata.get("native_source") != native_source_identity(job.source_fs_path):
+                        output.unlink(missing_ok=True)
+                        self.store.update(job.id, status="failed", error="Source changed during preparation")
+                        return
                     self.store.update(
                         job.id, status="ready", progress=100.0, output_path=str(output),
                         size_bytes=output.stat().st_size, error=None,
@@ -388,7 +435,13 @@ class OfflineSyncManager:
                 try: output.unlink(missing_ok=True)
                 except OSError: pass
             self.store.update(job.id, status="failed", error=last_error or "Offline conversion failed")
+        except Exception as exc:
+            current = self.store.get(job_id)
+            if current and current.status not in {"cancelled", "deleted"}:
+                self.store.update(job_id, status="failed", error=str(exc)[:1000])
         finally:
+            if native_locked:
+                self._native_lock.release()
             with self._lock:
                 self._threads.pop(job_id, None)
 

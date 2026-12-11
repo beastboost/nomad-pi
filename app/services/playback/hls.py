@@ -162,6 +162,17 @@ def build_hls_command(
 
     playback_mode = PlaybackMode(mode)
     source_codec = str(source_video_codec or "").strip().lower()
+    # Local H.264/AAC browser streams use the MPEG-TS path verified on iOS.
+    # Leave remote, HEVC, ALAC-only and video-transcode paths unchanged.
+    use_compat_ts = (
+        os.environ.get("NOMAD_LOCAL_H264_TS", "1") != "0"
+        and os.path.isfile(source_path)
+        and source_codec in {"h264", "avc"}
+        and playback_mode in {PlaybackMode.REMUX, PlaybackMode.TRANSCODE_AUDIO}
+        and str(target_audio_codec or "aac").lower() == "aac"
+    )
+    if use_compat_ts:
+        segment_pattern = str(output_dir / "segment_%05d.ts")
     if subtitle_stream_index is not None and playback_mode != PlaybackMode.TRANSCODE_VIDEO:
         raise HLSJobError("Image subtitle burn-in requires video transcoding")
 
@@ -207,7 +218,10 @@ def build_hls_command(
     else:
         cmd += ["-map", f"0:{int(audio_stream_index)}?"]
 
-    if playback_mode == PlaybackMode.REMUX:
+    if use_compat_ts:
+        cmd += ["-c:v", "copy", "-c:a", "aac", "-profile:a", "aac_low",
+                "-ac", "2", "-ar", "48000", "-b:a", "192k"]
+    elif playback_mode == PlaybackMode.REMUX:
         cmd += ["-c:v", "copy", "-c:a", "copy"]
         if source_codec in {"hevc", "h265"}:
             # Apple requires/strongly prefers hvc1 signalling for HEVC carried
@@ -253,8 +267,8 @@ def build_hls_command(
         "-hls_time", "4",
         "-hls_list_size", "0",
         "-hls_playlist_type", "event",
-        "-hls_segment_type", "fmp4",
-        "-hls_fmp4_init_filename", init_name,
+        "-hls_segment_type", "mpegts" if use_compat_ts else "fmp4",
+        *([] if use_compat_ts else ["-hls_fmp4_init_filename", init_name]),
         "-hls_flags", "independent_segments+temp_file",
         "-hls_segment_filename", segment_pattern,
         playlist_path,
@@ -485,6 +499,18 @@ class HLSManager:
             self._jobs[session_id] = job
             return job
 
+    @staticmethod
+    def _stop_process(process) -> None:
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            # Reap before clearing files or launching a replacement.
+            process.wait(timeout=5)
+
     def _try_fallback(self, job: HLSJob) -> bool:
         if not job.fallback_cmd or job.fallback_attempted:
             return False
@@ -492,6 +518,7 @@ class HLSManager:
             current = self._jobs.get(job.session_id)
             if current is not job or job.fallback_attempted:
                 return False
+            self._stop_process(job.process)
             job.fallback_attempted = True
             self._clear_outputs(job.directory)
             job.process = self._spawn(
@@ -553,15 +580,12 @@ class HLSManager:
 
     def stop(self, session_id: str, *, remove_cache: bool = False) -> None:
         with self._lock:
-            job = self._jobs.pop(session_id, None)
-        if job and job.process and job.process.poll() is None:
-            job.process.terminate()
-            try:
-                job.process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                job.process.kill()
-        if remove_cache:
-            shutil.rmtree(self.session_dir(session_id), ignore_errors=True)
+            job = self._jobs.get(session_id)
+            if job:
+                self._stop_process(job.process)
+                self._jobs.pop(session_id, None)
+            if remove_cache:
+                shutil.rmtree(self.session_dir(session_id), ignore_errors=True)
 
     def log_tail(self, session_id: str, max_bytes: int = 4000) -> str:
         path = self.session_dir(session_id) / "ffmpeg.log"
