@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Opt-in A733 OMX raw NV12 decoder. System Python with vendor GI required."""
 import argparse
+import os
 from fractions import Fraction
 from pathlib import Path
 import signal
 import sys
 import time
+
+# Vendor shared libraries can write directly to fd 1. Reserve a private
+# binary descriptor before importing or initializing GStreamer.
+RAW = os.fdopen(os.dup(1), 'wb', buffering=1024*1024)
+os.dup2(2, 1)
 
 import gi
 gi.require_version('Gst','1.0')
@@ -33,8 +39,8 @@ def main():
     pipe=Gst.parse_launch(
         f'filesrc name=source ! {demux} name=demux '
         f'demux. ! {caps} ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! '
-        f'{parser} ! {decoder} ! videoconvert ! videorate ! '
-        f'video/x-raw,format=NV12,width={w},height={h},framerate={rate.numerator}/{rate.denominator} ! '
+        f'{parser} ! {decoder} ! '
+        'video/x-raw ! '
         'appsink name=out sync=false max-buffers=2 drop=false')
     pipe.get_by_name('source').set_property('location',str(Path(a.source).resolve()))
     sink=pipe.get_by_name('out')
@@ -64,6 +70,7 @@ def main():
         deadline=time.monotonic()+10
         first=None
         previous=None
+        logged_caps=False
         while count<a.frames and not stopping:
             sample=sink.emit('try-pull-sample',200*Gst.MSECOND)
             check_error()
@@ -84,29 +91,48 @@ def main():
             if previous is not None and abs((pts-previous)-Gst.SECOND/float(rate))>2_000_000:
                 raise RuntimeError('Non-CFR OMX output')
             previous=pts
-            info=GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+            caps=sample.get_caps()
+            info=GstVideo.VideoInfo.new_from_caps(caps)
+            fmt=info.finfo.name
             meta=GstVideo.buffer_get_video_meta(buf)
             offsets=meta.offset if meta else info.offset
             strides=meta.stride if meta else info.stride
             data=buf.extract_dup(0,buf.get_size())
-            for plane,rows in ((0,h),(1,h//2)):
+            if not logged_caps:
+                print(f'OMX negotiated {caps.to_string()}, strides={list(strides)}, offsets={list(offsets)}, bytes={len(data)}',file=sys.stderr,flush=True)
+                logged_caps=True
+            # Vendor OMX can expose macroblock-aligned storage instead of
+            # the visible frame dimensions. Never force those dimensions in caps.
+            if not (w<=info.width<=w+31 and h<=info.height<=h+31):
+                raise RuntimeError(f'Unexpected OMX dimensions {info.width}x{info.height} vs {w}x{h}')
+            if fmt not in ('NV12','I420','YV12'):
+                raise RuntimeError(f'Unsupported OMX raw format: {fmt}')
+            def plane_bytes(plane, cols, rows):
                 offset,stride=int(offsets[plane]),int(strides[plane])
-                if stride<w or offset+(rows-1)*stride+w>len(data):
+                if offset<0 or stride<cols or offset+(rows-1)*stride+cols>len(data):
                     raise RuntimeError('Invalid decoded plane layout')
-                if stride==w:
-                    sys.stdout.buffer.write(data[offset:offset+w*rows])
-                else:
-                    for row in range(rows):
-                        pos=offset+row*stride
-                        sys.stdout.buffer.write(data[pos:pos+w])
+                if stride==cols:
+                    return data[offset:offset+cols*rows]
+                return b''.join(data[offset+r*stride:offset+r*stride+cols] for r in range(rows))
+            y=plane_bytes(0,w,h)
+            if fmt=='NV12':
+                uv=plane_bytes(1,w,h//2)
+            else:
+                u,v=(1,2) if fmt=='I420' else (2,1)
+                uv=bytearray(w*h//2)
+                uv[0::2]=plane_bytes(u,w//2,h//2)
+                uv[1::2]=plane_bytes(v,w//2,h//2)
+            RAW.write(y)
+            RAW.write(uv)
             count+=1
-        sys.stdout.buffer.flush()
+        RAW.flush()
         print(f'{decoder}: {count} frames, first={first}, last={previous}',file=sys.stderr,flush=True)
         return 0 if count==a.frames or stopping else 1
     except BrokenPipeError:
         return 0 if stopping else 1
     finally:
         pipe.set_state(Gst.State.NULL)
+        RAW.close()
 
 if __name__=='__main__':
     raise SystemExit(main())
