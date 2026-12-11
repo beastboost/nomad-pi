@@ -354,12 +354,13 @@
 
     stopVideo = function nomadStopVideo() {
         const retiring = Core.current;
-        Core.current = null;
+        Core.touchScrubbing = false;
         if (retiring) {
             stopHeartbeat(retiring);
             destroyHls(retiring);
         }
         legacyStopVideo();
+        Core.current = null;
         retireSession(retiring?.id);
     };
 
@@ -621,7 +622,7 @@
             const endpoint = '/playback/sessions/' + encodeURIComponent(id) + '/native-timeline';
             const request = () => api(endpoint, {
                 method: 'POST',
-                body: JSON.stringify({ position: absolutePosition() }),
+                body: JSON.stringify({ path: current.path, position: absolutePosition() }),
             });
             preparing = true;
             button.disabled = true;

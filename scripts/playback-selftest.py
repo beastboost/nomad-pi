@@ -93,6 +93,8 @@ def smoke_hls() -> dict:
                 mode="remux",
                 target_video_codec=None,
                 target_audio_codec=None,
+                source_video_codec=probed.video_codec,
+                compatibility_ts=True,
                 source_width=probed.width,
                 source_height=probed.height,
                 start_position=0,
@@ -107,14 +109,14 @@ def smoke_hls() -> dict:
             }
 
         session_dir = manager.session_dir(session_id)
-        segments = sorted(session_dir.glob("segment_*.m4s"))
+        ts_segments = sorted(session_dir.glob("segment_*.ts"))
+        segments = ts_segments or sorted(session_dir.glob("segment_*.m4s"))
         init = session_dir / "init.mp4"
         text = playlist.read_text(encoding="utf-8", errors="replace") if playlist.exists() else ""
         output_ok = bool(
             playlist.is_file()
             and playlist.stat().st_size > 0
-            and init.is_file()
-            and init.stat().st_size > 0
+            and (ts_segments or (init.is_file() and init.stat().st_size > 0))
             and segments
             and "#EXTM3U" in text
         )
@@ -130,7 +132,8 @@ def smoke_hls() -> dict:
                 "duration": probed.duration,
             },
             "playlist": playlist.name,
-            "init_segment": init.name,
+            "init_segment": init.name if init.is_file() else None,
+            "segment_type": "mpegts" if ts_segments else "fmp4",
             "media_segments": len(segments),
         }
         manager.stop(session_id, remove_cache=True)

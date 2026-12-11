@@ -153,6 +153,7 @@ def build_hls_command(
     start_position: float = 0,
     input_readrate: Optional[float] = None,
     readrate_supported: Optional[bool] = None,
+    compatibility_ts: bool = False,
 ) -> list[str]:
     ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
     output_dir = Path(output_dir)
@@ -165,7 +166,8 @@ def build_hls_command(
     # Local H.264/AAC browser streams use the MPEG-TS path verified on iOS.
     # Leave remote, HEVC, ALAC-only and video-transcode paths unchanged.
     use_compat_ts = (
-        os.environ.get("NOMAD_LOCAL_H264_TS", "1") != "0"
+        compatibility_ts
+        and os.environ.get("NOMAD_LOCAL_H264_TS", "1") != "0"
         and os.path.isfile(source_path)
         and source_codec in {"h264", "avc"}
         and playback_mode in {PlaybackMode.REMUX, PlaybackMode.TRANSCODE_AUDIO}
@@ -380,6 +382,7 @@ class HLSManager:
         max_height: Optional[int] = None,
         max_bitrate: Optional[int] = None,
         start_position: float = 0,
+        compatibility_ts: bool = False,
     ) -> HLSJob:
         if not shutil.which("ffmpeg"):
             raise HLSJobError("ffmpeg is not installed")
@@ -427,6 +430,7 @@ class HLSManager:
                 max_bitrate=max_bitrate,
                 start_position=start_position,
                 input_readrate=streaming_input_readrate(playback_mode),
+                compatibility_ts=compatibility_ts,
             )
 
             use_a733_gst = (

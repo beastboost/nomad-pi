@@ -188,6 +188,7 @@ def delete_offline_copy(
 
 
 class NativeTimelineRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4000)
     position: float = Field(default=0, ge=0, allow_inf_nan=False)
 
 
@@ -219,6 +220,10 @@ def prepare_native_timeline(
     old = core.session_store.get(session_id, user_id=user_id)
     if not old or old.state in {"stopped", "failed"}:
         raise HTTPException(status_code=404, detail="Active playback session not found")
+    if request.path != old.path:
+        raise HTTPException(status_code=409, detail="Playback source mismatch")
+    if _policy and _policy.get("enabled") and not _policy.get("allow_offline_sync", True):
+        raise HTTPException(status_code=403, detail="This profile cannot prepare offline copies")
     metadata = old.metadata or {}
     if (old.mode not in {PlaybackMode.REMUX.value, PlaybackMode.TRANSCODE_AUDIO.value}
             or old.audio_track is not None or old.subtitle_track is not None

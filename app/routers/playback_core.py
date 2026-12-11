@@ -185,6 +185,7 @@ def _ensure_hls(session: PlaybackSession, fs_path: Optional[str] = None) -> Path
         target_video_codec=target.get("video_codec"),
         target_audio_codec=target.get("audio_codec"),
         source_video_codec=source.get("video_codec"),
+        compatibility_ts="aac" in (caps.get("audio_codecs") or []),
         source_width=source.get("width"),
         source_height=source.get("height"),
         max_width=caps.get("max_width"),

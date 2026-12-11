@@ -135,7 +135,7 @@ def test_local_h264_ts_keeps_video_and_downmixes(monkeypatch, tmp_path):
     source.touch()
     cmd = build_hls_command(source_path=str(source), output_dir=tmp_path,
                             mode="remux", target_video_codec=None,
-                            target_audio_codec=None, source_video_codec="h264")
+                            target_audio_codec=None, source_video_codec="h264", compatibility_ts=True)
     assert _arg_after(cmd, "-hls_segment_type") == "mpegts"
     assert _arg_after(cmd, "-c:v") == "copy"
     assert _arg_after(cmd, "-c:a") == "aac"
@@ -144,12 +144,40 @@ def test_local_h264_ts_keeps_video_and_downmixes(monkeypatch, tmp_path):
     monkeypatch.setenv("NOMAD_LOCAL_H264_TS", "0")
     cmd = build_hls_command(source_path=str(source), output_dir=tmp_path,
                             mode="remux", target_video_codec=None,
-                            target_audio_codec=None, source_video_codec="h264")
+                            target_audio_codec=None, source_video_codec="h264", compatibility_ts=True)
     assert _arg_after(cmd, "-hls_segment_type") == "fmp4"
 
 
 def test_remote_h264_keeps_fmp4(tmp_path):
     cmd = build_hls_command(source_path="https://example.invalid/movie.mkv", output_dir=tmp_path,
                             mode="remux", target_video_codec=None,
+                            target_audio_codec=None, source_video_codec="h264", compatibility_ts=True)
+    assert _arg_after(cmd, "-hls_segment_type") == "fmp4"
+
+
+def test_unflagged_local_cache_keeps_fmp4(tmp_path):
+    source = tmp_path / "remote-cache.mkv"
+    source.touch()
+    cmd = build_hls_command(source_path=str(source), output_dir=tmp_path,
+                            mode="remux", target_video_codec=None,
                             target_audio_codec=None, source_video_codec="h264")
     assert _arg_after(cmd, "-hls_segment_type") == "fmp4"
+
+
+def test_hardware_fallback_reaps_previous_process(tmp_path):
+    from app.services.playback.hls import HLSManager, HLSJob
+    from unittest.mock import Mock
+    manager = HLSManager(root=str(tmp_path))
+    process = Mock()
+    process.poll.return_value = None
+    job = HLSJob("test", "movie.mkv", tmp_path, process, tmp_path / "ffmpeg.log",
+                 fallback_encoder="libx264", fallback_cmd=["ffmpeg"])
+    manager._jobs["test"] = job
+    replacement = Mock()
+    def spawn(*args, **kwargs):
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once()
+        return replacement
+    manager._spawn = spawn
+    assert manager._try_fallback(job)
+    assert job.process is replacement

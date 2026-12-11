@@ -139,3 +139,37 @@ def test_native_timeline_never_encodes_video(tmp_path):
     incompatible = MediaProbe(container="mkv", video_codec="hevc",
                               pixel_format="yuv420p", width=1920, height=1080, duration=120)
     assert manager._commands(job, incompatible, tmp_path / "native.mp4") == []
+
+
+def test_native_timeline_real_media(tmp_path):
+    import shutil
+    import subprocess
+    import pytest
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg required for media regression")
+    source = tmp_path / "movie.mkv"
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i",
+                    "sine=frequency=400:sample_rate=48000", "-t", "3",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24",
+                    "-c:a", "aac", str(source)], check=True, timeout=30)
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    from app.services.playback.probe import probe_media
+    probe = probe_media(str(source))
+    output = tmp_path / "native.mp4"
+    _, command = manager._commands(job, probe, output)[0]
+    subprocess.run(command, capture_output=True, check=True, timeout=30)
+    def video_hashes(path):
+        result = subprocess.run([ffmpeg, "-v", "error", "-i", str(path), "-map", "0:v:0",
+                                 "-f", "framemd5", "-"], capture_output=True, text=True,
+                                check=True, timeout=30)
+        return [line.split(",")[-1].strip() for line in result.stdout.splitlines()
+                if line and not line.startswith("#")]
+    assert video_hashes(source) == video_hashes(output)
+    subprocess.run([ffmpeg, "-v", "error", "-xerror", "-ss", "2", "-i", str(output),
+                    "-t", "0.5", "-f", "null", "-"], check=True, timeout=30)
+    assert 2.9 < probe_media(str(output)).duration < 3.2
