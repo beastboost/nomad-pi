@@ -279,21 +279,118 @@
         }
     }
 
+    function cancelPreparation() {
+        const active = Core.preparation;
+        if (!active) return;
+        active.cancelled = true;
+        active.panel?.remove();
+        Core.preparation = null;
+    }
+
+    function preparationPanel(state) {
+        const panel = document.createElement('div');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-label', 'Preparing seekable video');
+        panel.setAttribute('aria-modal', 'true');
+        panel.style.cssText = 'position:fixed;inset:0;z-index:400;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:24px';
+        const card = document.createElement('div');
+        card.style.cssText = 'width:min(100%,380px);padding:24px;border-radius:16px;background:#20212d;color:white';
+        const title = document.createElement('strong');
+        title.textContent = 'Preparing seekable video';
+        const status = document.createElement('p');
+        status.textContent = 'Remuxing video without re-encoding…';
+        status.setAttribute('role', 'status');
+        const progress = document.createElement('progress');
+        progress.max = 100;
+        progress.value = 0;
+        progress.style.cssText = 'width:100%;margin:8px 0 16px';
+        const note = document.createElement('p');
+        note.textContent = 'First play creates a reusable MP4. Future plays can start directly with the full movie timeline.';
+        note.style.cssText = 'font-size:13px;line-height:1.5;opacity:.8';
+        const cancel = document.createElement('button');
+        cancel.className = 'btn btn-block';
+        cancel.textContent = 'Cancel waiting';
+        cancel.addEventListener('click', cancelPreparation);
+        const stream = document.createElement('button');
+        stream.className = 'btn btn-block';
+        stream.style.marginTop = '8px';
+        stream.textContent = 'Play now (limited native seeking)';
+        stream.addEventListener('click', () => {
+            state.streamNow = true;
+            panel.remove();
+        });
+        card.append(title, status, progress, note, cancel, stream);
+        panel.appendChild(card);
+        document.body.appendChild(panel);
+        state.panel = panel;
+        state.status = status;
+        state.progress = progress;
+    }
+
+    async function requestPlayback(path, at) {
+        cancelPreparation();
+        const state = {cancelled: false, streamNow: false, panel: null};
+        Core.preparation = state;
+        const capabilities = browserCapabilities();
+        // Browsers with native HLS expose Apple's live controls for EVENT
+        // playlists. Ask the server for a finite, range-seekable source first.
+        const preferSeekable = nativeHlsSupported(document.createElement('video'));
+        const start = prefer => api('/playback/start', {
+            method: 'POST',
+            body: JSON.stringify({
+                path, capabilities, device_id: deviceId(), quality: 'auto',
+                position: Math.max(0, Number(at) || 0), prefer_seekable: prefer,
+            }),
+        });
+        try {
+            let result = await start(preferSeekable);
+            if (result?.preparation && !state.cancelled) {
+                preparationPanel(state);
+                const id = result.preparation.id;
+                if (!id) throw new Error('Server did not return a preparation job');
+                for (;;) {
+                    if (state.cancelled) return null;
+                    if (state.streamNow) {
+                        result = await start(false);
+                        break;
+                    }
+                    const data = await api('/playback/offline/' + encodeURIComponent(id));
+                    const job = data?.job;
+                    if (!job) throw new Error('Preparation job not found');
+                    const pct = Math.min(100, Math.max(0, Number(job.progress || 0)));
+                    state.progress.value = pct;
+                    state.status.textContent = pct >= 99
+                        ? 'Finalising MP4 index…'
+                        : 'Preparing video: ' + Math.round(pct) + '%';
+                    if (['failed', 'cancelled', 'deleted'].includes(job.status)) {
+                        throw new Error(job.error || 'Video preparation ' + job.status);
+                    }
+                    if (job.status === 'ready' && job.ready) {
+                        result = await start(true);
+                        if (result?.preparation) throw new Error('Prepared file changed; open the movie again');
+                        break;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                }
+            }
+            if (state.cancelled || Core.preparation !== state) {
+                retireSession(result?.session?.id);
+                return null;
+            }
+            return result;
+        } finally {
+            state.panel?.remove();
+            if (Core.preparation === state) Core.preparation = null;
+        }
+    }
+
     playVideo = async function nomadPlayVideo(path, at = 0) {
         const mediaKind = kindOf(path);
         if (mediaKind !== 'video') return legacyPlayVideo(path, at);
 
         try {
-            const result = await api('/playback/start', {
-                method: 'POST',
-                body: JSON.stringify({
-                    path,
-                    capabilities: browserCapabilities(),
-                    device_id: deviceId(),
-                    quality: 'auto',
-                    position: Math.max(0, Number(at) || 0),
-                }),
-            });
+            const result = await requestPlayback(path, at);
+            if (!result) return;
 
             console.info('[Nomad playback plan]', {
                 path,
@@ -304,7 +401,7 @@
             });
 
             const isHls = result.playback?.type === 'hls';
-            const legacyStart = isHls ? 0 : Math.max(0, Number(at) || 0);
+            const legacyStart = isHls ? 0 : Math.max(0, Number(result.session?.position ?? at) || 0);
             runLegacyPlayer(path, result.playback.url, legacyStart);
 
             const sourceDuration = Number(result.session?.duration || result.plan?.source?.duration || 0);
@@ -339,6 +436,9 @@
                 toast(`${modeLabel || 'Optimized'} playback`, 'info', 2400);
                 await attachHls(current, true);
             }
+            if (!isHls && result.session?.metadata?.native_copy_id) {
+                $('#player-sub').textContent = 'MP4 · Full timeline';
+            }
             startHeartbeat(current);
         } catch (err) {
             console.warn('[Nomad playback core] optimized playback failed:', err);
@@ -354,6 +454,7 @@
     };
 
     stopVideo = function nomadStopVideo() {
+        cancelPreparation();
         const retiring = Core.current;
         finishDrag(false);
         Core.touchScrubbing = false;
@@ -583,7 +684,7 @@
                     display: block; box-sizing: border-box; width: 100%;
                     height: 44px; margin: 0; padding: 0; border: 0;
                     accent-color: var(--color-accent);
-                    cursor: pointer; touch-action: none;
+                    cursor: pointer; touch-action: pan-y;
                     -webkit-user-select: none; user-select: none;
                 }
                 #player-scrubber .scrub-times { margin-top: 0; }
@@ -632,7 +733,11 @@
             };
             window.addEventListener('pointerup', end, true);
             window.addEventListener('touchend', end, { capture: true, passive: true });
-            window.addEventListener('pointercancel', () => finishDrag(false), true);
+            // iOS may cancel a pointer sequence when its native range control
+            // takes ownership of the touch. Do not reset the thumb mid-drag.
+            window.addEventListener('pointercancel', event => {
+                if (event.pointerType !== 'touch') finishDrag(false);
+            }, true);
             window.addEventListener('touchcancel', () => finishDrag(false), true);
             range.addEventListener('blur', () => finishDrag(true));
             // The legacy scrubber is a bubbling click handler; keep it from

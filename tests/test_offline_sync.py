@@ -173,3 +173,19 @@ def test_native_timeline_real_media(tmp_path):
     subprocess.run([ffmpeg, "-v", "error", "-xerror", "-ss", "2", "-i", str(output),
                     "-t", "0.5", "-f", "null", "-"], check=True, timeout=30)
     assert 2.9 < probe_media(str(output)).duration < 3.2
+
+
+def test_native_timeline_aac_is_fast_stream_copy(tmp_path):
+    store = OfflineSyncStore(db_path=str(tmp_path / "offline.db"))
+    manager = OfflineSyncManager(store, root=str(tmp_path / "out"))
+    source = tmp_path / "movie.mkv"
+    source.touch()
+    job = store.create(user_id=1, source_path="/data/movies/movie.mkv",
+                       source_fs_path=str(source), quality="native-timeline")
+    probe = MediaProbe(container="mkv", video_codec="h264", audio_codec="aac",
+                       pixel_format="yuv420p", width=1920, height=816, duration=5960)
+    _, cmd = manager._commands(job, probe, tmp_path / "native.mp4")[0]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert "-ac" not in cmd
+    assert cmd[cmd.index("-movflags") + 1] == "+faststart"

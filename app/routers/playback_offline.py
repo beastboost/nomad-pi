@@ -204,6 +204,32 @@ def resolve_native_timeline(session, source_path: str) -> str:
     return job.output_path
 
 
+def get_or_prepare_native_copy(user_id, web_path, source_path, source):
+    """One shared preparation/cache path for automatic and explicit native playback."""
+    try:
+        identity = native_source_identity(source_path)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+    with _native_creation_lock:
+        job = store.find_existing(user_id=user_id, source_path=web_path, quality="native-timeline")
+        if job and job.metadata.get("native_source") == identity:
+            if job.status == "ready" and job.output_path and os.path.isfile(job.output_path):
+                return job
+            if job.status in {"queued", "preparing", "running"}:
+                if job.status == "queued":
+                    manager.start(job)
+                return job
+        if shutil.disk_usage(manager.root).free < native_space_required(source_path, float(source.duration)):
+            raise HTTPException(status_code=507, detail="Not enough free disk space for a seekable MP4")
+        job = store.create(
+            user_id=user_id, source_path=web_path, source_fs_path=source_path,
+            quality="native-timeline", metadata={"native_source": identity,
+                "source_name": os.path.basename(source_path)},
+        )
+        manager.start(job)
+        return job
+
+
 @router.post("/sessions/{session_id}/native-timeline")
 def prepare_native_timeline(
     session_id: str,
@@ -235,30 +261,14 @@ def prepare_native_timeline(
     source_path = _resolve_local(old.path)
     try:
         source = probe_media(source_path)
-        identity = native_source_identity(source_path)
     except (ProbeError, OSError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not native_timeline_supported(source):
         raise HTTPException(status_code=422, detail="Full timeline currently requires 8-bit H.264 up to 1080p")
 
-    with _native_creation_lock:
-        job = store.find_existing(user_id=user_id, source_path=old.path, quality="native-timeline")
-        if (job and job.metadata.get("native_source") == identity
-                and job.status == "ready" and job.output_path and os.path.isfile(job.output_path)):
-            pass
-        elif (job and job.metadata.get("native_source") == identity
-                and job.status in {"queued", "preparing", "running"}):
-            return {"job": _public(job)}
-        else:
-            if shutil.disk_usage(manager.root).free < native_space_required(source_path, float(source.duration)):
-                raise HTTPException(status_code=507, detail="Not enough free disk space for a full timeline")
-            job = store.create(
-                user_id=user_id, source_path=old.path, source_fs_path=source_path,
-                quality="native-timeline", metadata={"native_source": identity,
-                    "source_name": os.path.basename(source_path)},
-            )
-            manager.start(job)
-            return {"job": _public(job)}
+    job = get_or_prepare_native_copy(user_id, old.path, source_path, source)
+    if job.status != "ready":
+        return {"job": _public(job)}
 
     new_metadata = copy.deepcopy(metadata)
     new_metadata["native_copy_id"] = job.id

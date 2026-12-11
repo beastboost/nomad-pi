@@ -18,6 +18,7 @@ from app.routers.media import safe_fs_path_from_web_path
 from app.services.profile_policy import profile_policy_guard
 from app.services.playback import ClientCapabilities, PlaybackMode, PlaybackPlanner
 from app.services.playback.hls import HLSJobError, HLSManager
+from app.services.playback.planner import PlaybackPlan
 from app.services.playback.probe import ProbeError, probe_media
 from app.services.playback.store import PlaybackSession, PlaybackSessionStore
 from app.services.playback.tickets import StreamTicketSigner, TicketError
@@ -51,6 +52,8 @@ class PlaybackStartRequest(PlaybackPlanRequest):
     position: float = Field(default=0, ge=0)
     audio_track: Optional[int] = Field(default=None, ge=0)
     subtitle_track: Optional[int] = Field(default=None, ge=0)
+    # Native-browser clients can ask for a real finite timeline before playback.
+    prefer_seekable: bool = False
 
 
 class PlaybackHeartbeatRequest(BaseModel):
@@ -223,6 +226,34 @@ def start_playback(
             "reasons": list(plan.reasons),
         })
 
+    metadata = _metadata_for_session(source, plan, request.capabilities)
+    if (request.prefer_seekable
+            and request.audio_track is None and request.subtitle_track is None
+            and (request.quality or "auto") in {"auto", "original"}
+            and plan.mode in {PlaybackMode.REMUX, PlaybackMode.TRANSCODE_AUDIO}
+            and not (_policy and _policy.get("enabled")
+                     and not _policy.get("allow_offline_sync", True))):
+        from app.routers.playback_offline import get_or_prepare_native_copy
+        from app.services.offline_sync import native_timeline_supported
+        caps = _client_capabilities(request.capabilities)
+        if (native_timeline_supported(source)
+                and "mp4" in caps.containers and "h264" in caps.video_codecs
+                and "aac" in caps.audio_codecs):
+            job = get_or_prepare_native_copy(user_id, request.path, fs_path, source)
+            if job.status != "ready":
+                # Do not spawn an EVENT HLS stream while preparing the MP4.
+                # A separate status poll waits until the copy is complete.
+                return {"preparation": {"id": job.id, "status": job.status,
+                                        "progress": job.progress, "error": job.error}}
+            plan = PlaybackPlan(
+                mode=PlaybackMode.DIRECT_PLAY,
+                reasons=("Prepared finite MP4 timeline for native seeking",),
+                target_container="mp4", target_video_codec="h264",
+                target_audio_codec="aac" if source.has_audio else None,
+            )
+            metadata = _metadata_for_session(source, plan, request.capabilities)
+            metadata["native_copy_id"] = job.id
+
     session = session_store.create(
         user_id=user_id,
         path=request.path,
@@ -233,7 +264,7 @@ def start_playback(
         subtitle_track=request.subtitle_track,
         quality=request.quality or "auto",
         device_id=request.device_id,
-        metadata=_metadata_for_session(source, plan, request.capabilities),
+        metadata=metadata,
     )
 
     try:

@@ -329,11 +329,16 @@ class OfflineSyncManager:
         if job.quality == "native-timeline":
             if not native_timeline_supported(probe):
                 return []
-            # No video encoder fallback: this optional preparation is a remux
-            # plus stereo AAC, not a silent CPU-intensive video conversion.
-            return [("copy", base + ["-c:v", "copy", "-c:a", "aac",
-                    "-profile:a", "aac_low", "-ac", "2", "-ar", "48000",
-                    "-b:a", "192k"] + progress)]
+            # Keep both streams when AAC is already present. This avoids minutes
+            # of needless audio encoding on a 1 GiB appliance. Convert only
+            # incompatible audio, preserving the original video packets.
+            native_base = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+                           "-i", job.source_fs_path, "-map", "0:v:0",
+                           "-map", "0:a:0?", "-sn", "-dn", "-c:v", "copy"]
+            if probe.audio_codec in {None, "aac"}:
+                return [("copy", native_base + ["-c:a", "copy"] + progress)]
+            return [("audio", native_base + ["-c:a", "aac", "-profile:a", "aac_low",
+                    "-ac", "2", "-ar", "48000", "-b:a", "192k"] + progress)]
         if source_copyable:
             return [("copy", base + ["-c:v", "copy", "-c:a", "copy"] + progress)]
 

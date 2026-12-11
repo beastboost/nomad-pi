@@ -170,3 +170,53 @@ def test_hls_video_transcode_scales_to_client_limit(tmp_path):
     assert _arg_after(cmd, "-vf") == "scale=1920:1080"
     assert _arg_after(cmd, "-maxrate") == "8000000"
     assert _arg_after(cmd, "-c:a") == "aac"
+
+
+def test_native_start_returns_pending_without_hls(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.routers import playback_core as core, playback_offline as offline
+    from app.services.playback.planner import MediaProbe, PlaybackPlanner
+    source = MediaProbe(container="mkv", video_codec="h264", audio_codec="aac",
+                        pixel_format="yuv420p", width=1920, height=816, duration=5960)
+    monkeypatch.setattr(core, "_resolve_and_probe", lambda path: (str(tmp_path / "movie.mkv"), source))
+    monkeypatch.setattr(core, "planner", PlaybackPlanner())
+    monkeypatch.setattr(offline, "get_or_prepare_native_copy",
+                        lambda *args: SimpleNamespace(id="job", status="queued", progress=0, error=None))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Must not launch HLS or create a session during native preparation")
+    monkeypatch.setattr(core, "_ensure_hls", forbidden)
+    monkeypatch.setattr(core.session_store, "create", forbidden)
+    request = core.PlaybackStartRequest(
+        path="/data/movies/movie.mkv", prefer_seekable=True,
+        capabilities=core.ClientCapabilitiesRequest(containers=["mp4"],
+                                                     video_codecs=["h264"], audio_codecs=["aac"]),
+    )
+    result = core.start_playback(request, user_id=1, _policy=None)
+    assert result["preparation"]["id"] == "job"
+    assert "playback" not in result
+
+
+def test_native_start_ready_copy_returns_direct(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.routers import playback_core as core, playback_offline as offline
+    from app.services.playback.planner import MediaProbe, PlaybackPlanner
+    source = MediaProbe(container="mkv", video_codec="h264", audio_codec="aac",
+                        pixel_format="yuv420p", width=1920, height=816, duration=5960)
+    monkeypatch.setattr(core, "_resolve_and_probe", lambda path: (str(tmp_path / "movie.mkv"), source))
+    monkeypatch.setattr(core, "planner", PlaybackPlanner())
+    monkeypatch.setattr(offline, "get_or_prepare_native_copy",
+                        lambda *args: SimpleNamespace(id="job", status="ready"))
+    monkeypatch.setattr(core, "session_store", PlaybackSessionStore(db_path=str(tmp_path / "session.db")))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("A ready native MP4 must not launch HLS")
+    monkeypatch.setattr(core, "_ensure_hls", forbidden)
+    request = core.PlaybackStartRequest(
+        path="/data/movies/movie.mkv", prefer_seekable=True, position=120,
+        capabilities=core.ClientCapabilitiesRequest(containers=["mp4"],
+                                                     video_codecs=["h264"], audio_codecs=["aac"]),
+    )
+    result = core.start_playback(request, user_id=1, _policy=None)
+    assert result["playback"]["type"] == "direct"
+    assert result["session"]["metadata"]["native_copy_id"] == "job"
+    assert result["session"]["position"] == 120
+    assert result["session"]["duration"] == 5960
