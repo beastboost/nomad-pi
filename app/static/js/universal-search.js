@@ -313,15 +313,20 @@
         return entry;
     }
 
-    // Capture phase primes the legacy Download and Stream + Keep handlers before
-    // their normal delegated bubble listeners inspect data-grab/data-streamkeep.
+    // Universal results are not legacy rows. Dispatch directly so the order
+    // of document capture listeners cannot drop the first click.
     document.addEventListener('click', event => {
         const keep = event.target.closest('[data-universal-keep]');
         if (keep) {
-            if (primeLegacyAction(keep.dataset.universalKeep)) {
-                keep.dataset.streamkeep = '0';
-                setTimeout(() => delete keep.dataset.streamkeep, 0);
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            const entry = U.entries[Number(keep.dataset.universalKeep)];
+            const start = window.NomadStreamKeep?.start;
+            if (!entry || !start) {
+                toast('Stream + Keep is unavailable. Refresh and try again.', 'error');
+                return;
             }
+            start(entry.release, entry.title);
             return;
         }
         const download = event.target.closest('[data-universal-download]');
