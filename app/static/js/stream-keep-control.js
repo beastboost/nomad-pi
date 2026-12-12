@@ -89,21 +89,29 @@
         openSheet(`
           <div class="kicker" style="margin-bottom:6px">Stream + Keep</div>
           <div style="font-size:16px;margin-bottom:8px">${escapeHtml(title || 'Preparing media')}</div>
-          <div class="facts-note" id="stream-keep-status" style="text-align:left">${escapeHtml(message)}</div>
+          <div class="facts-note" id="stream-keep-status" role="status" style="text-align:left">${escapeHtml(message)}</div>
           <div class="bar" style="margin-top:14px"><span style="width:18%"></span></div>`);
     }
 
     function setPreparing(message, pct) {
         const text = $('#stream-keep-status');
-        if (text) text.textContent = message;
+        if (!text) return;
+        text.textContent = message;
         const bar = $('#sheet .bar span');
         if (bar && pct !== undefined) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
     }
 
-    async function resolveStreamKeep(index) {
-        const result = S.debrid.results?.[Number(index)];
-        const title = S.debrid.title;
-        if (!result || !title) return;
+    SK.start = async function startStreamKeep(result, title) {
+        if (!result || !title || SK.starting) return;
+        SK.starting = true;
+        try {
+            await resolveStreamKeep(result, title);
+        } finally {
+            SK.starting = false;
+        }
+    };
+
+    async function resolveStreamKeep(result, title) {
         statusSheet(result.name || title.title, 'Resolving cached release…');
 
         try {
@@ -120,8 +128,8 @@
                     title: title.title,
                     year: String(title.year || ''),
                     media_type: title.type || 'movie',
-                    season: result.season || 1,
-                    episode: result.episode || 1,
+                    season: title._season || result.season || 1,
+                    episode: title._episode || result.episode || 1,
                 }),
             });
             setPreparing('Opening the provider stream…', 32);
@@ -161,14 +169,23 @@
                 }),
             });
             setPreparing('Starting playback…', 90);
+            if (!$('#stream-keep-status')?.getClientRects().length) {
+                // Dismissal leaves the download running but releases the playback session.
+                if (started?.job?.id) {
+                    fetch(`${API}/playback/stream-keep/${encodeURIComponent(started.job.id)}/playback`, {
+                        method: 'DELETE', headers: authHeaders(), keepalive: true,
+                    }).catch(() => {});
+                }
+                return;
+            }
             closeSheet();
             await openRemotePlayer(started, title.title || filename);
         } catch (err) {
             const text = $('#stream-keep-status');
             if (text) text.textContent = err?.message || 'Could not start Stream + Keep';
             const bar = $('#sheet .bar span');
-            if (bar) bar.style.width = '100%';
-            toast(err?.message || 'Could not start Stream + Keep', 'error', 7000);
+            if (text && bar) bar.style.width = '100%';
+            if (!text || $('#sheet').classList.contains('hidden')) toast(err?.message || 'Could not start Stream + Keep', 'error', 7000);
         }
     }
 
@@ -363,6 +380,6 @@
         if (!button) return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        resolveStreamKeep(Number(button.dataset.streamkeep));
+        SK.start(S.debrid.results?.[Number(button.dataset.streamkeep)], S.debrid.title);
     }, true);
 })();
