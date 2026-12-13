@@ -1,0 +1,9 @@
+{
+  "packageName": "com.nomadpi.tv",
+  "versionName": "0.3.0",
+  "versionCode": 4,
+  "minSdk": 25,
+  "size": 4299311,
+  "sha256": "c19160052e5df8d94825d08f816152257bc628a1f689d3ecfb739e58232da978",
+  "notes": "Check for updates from GitHub in Settings or before sign-in. Nomad verifies the file, app version and signing certificate before asking you to install."
+}
