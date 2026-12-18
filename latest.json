@@ -1,9 +1,9 @@
 {
   "packageName": "com.nomadpi.tv",
-  "versionName": "0.4.0",
-  "versionCode": 5,
+  "versionName": "0.5.0",
+  "versionCode": 6,
   "minSdk": 25,
-  "size": 4320839,
-  "sha256": "876b6ca2d6549d3b736a0bd06867b5b57849e65a8cfabe66eeb7242b8b89e710",
-  "notes": "Browse seasons, preview episodes and switch shows directly from Plex or Nomad. See watched episodes and resume times at a glance. Back returns to the current episode, even after autoplay."
+  "size": 4338375,
+  "sha256": "61e29d595643f0b7aca3fdfd08048a4f48d86878e76f1c4829159299c7eeb7e7",
+  "notes": "New Home, top navigation, profiles, Plex, episodes, movie details and Settings. Discover nearby servers or enter an IP and test the connection. Fire TV search now has its own keyboard. Press Play/Pause to search."
 }
