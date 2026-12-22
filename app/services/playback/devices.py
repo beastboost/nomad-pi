@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -52,7 +53,19 @@ class PlaybackDevice:
         )
         if not data["online"]:
             data["now_playing"] = None  # what it played when it was last heard is not "now"
+        elif self.now_playing:
+            data["now_playing"] = self._by_now(self.now_playing)
         return data
+
+    @staticmethod
+    def _by_now(told: Dict[str, Any]) -> Dict[str, Any]:
+        """A device tells its position now and then; a film that is playing has moved on since."""
+        now = {key: value for key, value in told.items() if key != "told_at"}
+        age = time.time() - float(told.get("told_at") or 0)
+        if told.get("state") == "playing" and 0 < age < 120:
+            position, duration = float(now.get("position") or 0) + age, float(now.get("duration") or 0)
+            now["position"] = round(min(position, duration) if duration > 0 else position, 1)
+        return now
 
 
 @dataclass(frozen=True)
@@ -253,6 +266,8 @@ class PlaybackDeviceStore:
     def set_now_playing(self, *, user_id: int, device_id: str, now: Optional[Dict[str, Any]]) -> None:
         """What the device itself says it is playing; None when nothing is."""
         self.ensure_schema()
+        if now:
+            now = {**now, "told_at": time.time()}
         conn = self._connect()
         try:
             conn.execute(

@@ -1,4 +1,5 @@
 """Playing on another device: who may, what is found, and that nothing starts late or twice."""
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -215,3 +216,89 @@ def test_resumes_where_the_account_left_off(store, client, library):
     client.post(f"{ALL}/devices/tv/play", json={"title": "Zz Kestrel"})
     client.post(f"{ALL}/devices/tv/play", json={"title": "Zz Kestrel", "resume": False})
     assert [c.payload["position"] for c in store.claim(user_id=1, target_device_id="tv")] == [600, 0]
+
+
+# ------------------------------------------------------------------ what exactly is playing
+
+@pytest.fixture
+def fresh():
+    remote._known.clear()
+    remote._asking.clear()
+
+
+def told(client, device="tv"):
+    return next(d for d in client.get(ALL + "/devices").json()["devices"] if d["id"] == device)["now_playing"]
+
+
+def playing(client, path, title, **more):
+    assert client.post("/api/playback/devices/tv/heartbeat", json={"now_playing": {"title": title, "path": path, **more}}).status_code == 200
+
+
+def test_a_local_file_is_named_by_the_library(store, client, library, fresh):
+    sign_in(1)
+    library("shows", "/data/shows/Zz Kestrel (2022)/Season 01/zz.kestrel.s01e02.mkv", imdb="tt1234567", title="Zz Kestrel")
+    playing(client, "/data/shows/Zz Kestrel (2022)/Season 01/zz.kestrel.s01e02.mkv", "zz.kestrel.s01e02.mkv")
+    now = told(client)
+    assert (now["title"], now["imdb_id"], now["year"]) == ("Zz Kestrel S01E02", "tt1234567", 2022)
+    library("movies", "/data/movies/Zz.Film.2024.1080p.mkv", name="Zz.Film.2024.1080p.mkv")
+    playing(client, "/data/movies/Zz.Film.2024.1080p.mkv", "Zz.Film.2024.1080p.mkv")
+    now = told(client)
+    assert (now["title"], now["year"]) == ("Zz Film", 2024) and "imdb_id" not in now
+
+
+def test_what_nomad_does_not_know_stays_as_the_device_said(store, client, fresh):
+    sign_in(1)
+    playing(client, "/data/movies/nobody indexed this.mkv", "As told", imdb_id="tt7654321")
+    assert (told(client)["title"], told(client)["imdb_id"]) == ("As told", "tt7654321")
+
+
+def test_a_plex_episode_names_its_series(store, client, fresh, monkeypatch):
+    sign_in(1)
+    items = {"/library/metadata/22": {"type": "episode", "title": "Half Loop", "grandparentTitle": "Zz Kestrel", "grandparentRatingKey": "20",
+                                      "parentIndex": 1, "index": 2, "year": 2023, "Guid": [{"id": "imdb://tt9999999"}]},
+             "/library/metadata/20": {"type": "show", "title": "Zz Kestrel", "year": 2022, "Guid": [{"id": "imdb://tt1234567"}]}}
+    asked = []
+
+    def catalog(path, params=None):
+        asked.append(path)
+        return {"Metadata": [items[path]]}
+
+    monkeypatch.setattr(remote.plex, "catalog", catalog)
+    playing(client, "plex:22", "Half Loop")
+    for _ in range(100):
+        now = told(client)
+        if "imdb_id" in now:
+            break
+        time.sleep(0.02)
+    assert (now["title"], now["episode_title"], now["imdb_id"], now["year"]) == ("Zz Kestrel S01E02", "Half Loop", "tt1234567", 2022)
+    assert len(asked) == 2  # and not again for every look
+
+    # An ordinary account cannot read titles out of Plex by claiming to play them.
+    assert remote._known_about("plex:22", False) == {}
+
+
+def test_a_slow_or_broken_plex_keeps_nobody_waiting(store, client, fresh, monkeypatch):
+    sign_in(1)
+    asked = []
+
+    def catalog(path, params=None):
+        asked.append(path)
+        time.sleep(0.5)
+        raise HTTPException(502, "off")
+
+    monkeypatch.setattr(remote.plex, "catalog", catalog)
+    playing(client, "plex:23", "Half Loop")
+    started = time.monotonic()
+    assert told(client)["title"] == "Half Loop" and time.monotonic() - started < 0.4
+    time.sleep(0.7)
+    assert told(client)["title"] == "Half Loop" and len(asked) == 1
+
+
+def test_the_position_moves_on_while_it_plays(store, client, fresh):
+    sign_in(1)
+    device = store.get(user_id=1, device_id="tv")
+    now = {"title": "Dune", "position": 60.0, "duration": 100.0, "state": "playing", "told_at": time.time() - 8}
+    from dataclasses import replace
+    assert replace(device, now_playing=now).to_dict()["now_playing"]["position"] == pytest.approx(68, abs=0.5)
+    assert replace(device, now_playing={**now, "position": 98.0}).to_dict()["now_playing"]["position"] == 100
+    assert replace(device, now_playing={**now, "state": "paused"}).to_dict()["now_playing"] == {k: v for k, v in {**now, "state": "paused"}.items() if k != "told_at"}

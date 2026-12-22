@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
 import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Dict, Literal, Optional
@@ -78,6 +80,8 @@ def household_devices(user_id: int = Depends(get_current_user_id)):
         now = data["now_playing"]
         if data["online"] and not now and device.current_session_id:
             now = _from_session(device)
+        if now and now.get("path"):
+            now = {**now, **_known_about(now["path"], _is_admin(device.user_id))}
         result.append({
             "id": device.device_id,
             "user_id": device.user_id,
@@ -115,6 +119,115 @@ def _title_of(path: str) -> str:
     finally:
         database.return_db(conn)
     return (row["title"] if row and row["title"] else path.rsplit("/", 1)[-1]) or "Unknown"
+
+
+# ------------------------------------------------------------------ what exactly is playing
+
+# A device names what it plays the way its own list did: an episode by its own title, a file by its
+# name. Nomad has the item itself, so it says which film or episode of which series that is.
+KEEP_KNOWN, KEEP_UNKNOWN = 3600, 60
+_known: Dict[str, tuple] = {}  # path -> (until, facts)
+_asking: set = set()
+_known_lock = threading.Lock()
+
+
+def _known_about(path: str, admin: bool) -> Dict[str, Any]:
+    """title, imdb_id, year and, for an episode, episode_title; only what is known for certain."""
+    from_plex = re.fullmatch(r"plex:(\d{1,12})", path)
+    if from_plex and not admin:  # Nomad lets only admins at the Plex library
+        return {}
+    with _known_lock:
+        until, facts = _known.get(path, (0, {}))
+        if time.monotonic() < until or path in _asking:
+            return facts
+        if from_plex:
+            _asking.add(path)
+    if not from_plex:
+        return _remember(path, _describe_local(path))
+    # Plex can take long to answer or be off: whoever asks who is watching does not wait for that.
+    threading.Thread(target=_ask_plex, args=(path, int(from_plex.group(1))), daemon=True).start()
+    return facts
+
+
+def _remember(path: str, facts: Dict[str, Any]) -> Dict[str, Any]:
+    with _known_lock:
+        if len(_known) > 200:
+            _known.clear()
+        _known[path] = (time.monotonic() + (KEEP_KNOWN if facts.get("imdb_id") else KEEP_UNKNOWN), facts)
+        _asking.discard(path)
+    return facts
+
+
+def _ask_plex(path: str, key: int) -> None:
+    facts: Dict[str, Any] = {}
+    try:
+        facts = _describe_plex(key)
+    except Exception as error:
+        logger.info("Plex could not say what is playing: %s", type(error).__name__)
+    finally:
+        _remember(path, facts)
+
+
+def _facts(title: Optional[str], imdb: Optional[str], year: Any, episode: Optional[tuple] = None, episode_title: Optional[str] = None) -> Dict[str, Any]:
+    if not title:
+        return {}
+    if episode:
+        title = f"{title} S{episode[0]:02d}E{episode[1]:02d}"
+    year = re.search(r"(?:19|20)\d{2}", str(year or ""))
+    facts = {
+        "title": title, "imdb_id": imdb if re.fullmatch(r"tt\d{5,12}", imdb or "") else None,
+        "year": int(year.group()) if year else None, "episode_title": episode_title,
+    }
+    return {key: value for key, value in facts.items() if value is not None}
+
+
+def _describe_plex(key: int) -> Dict[str, Any]:
+    entry = (plex.catalog(f"/library/metadata/{key}", {"includeGuids": 1}).get("Metadata") or [{}])[0]
+    if entry.get("type") != "episode":
+        return _facts(entry.get("title"), _plex_imdb(entry), entry.get("year"))
+    show: Dict[str, Any] = {}
+    if str(entry.get("grandparentRatingKey", "")).isdigit():
+        show = (plex.catalog(f"/library/metadata/{int(entry['grandparentRatingKey'])}", {"includeGuids": 1}).get("Metadata") or [{}])[0]
+    if entry.get("parentIndex") is None or entry.get("index") is None:
+        return _facts(entry.get("grandparentTitle"), _plex_imdb(show), show.get("year"), None, entry.get("title"))
+    return _facts(entry.get("grandparentTitle"), _plex_imdb(show), show.get("year"),
+                  (int(entry["parentIndex"]), int(entry["index"])), entry.get("title"))
+
+
+def _describe_local(path: str) -> Dict[str, Any]:
+    conn = database.get_db()
+    try:
+        row = conn.execute(
+            """SELECT li.category, li.name, li.year, fm.title, fm.custom_title, fm.imdb_id, fm.year AS meta_year
+               FROM library_index li LEFT JOIN file_metadata fm ON fm.path = li.path WHERE li.path = ?""",
+            (path,),
+        ).fetchone()
+    finally:
+        database.return_db(conn)
+    if not row:
+        return {}
+    episode = _episode_of(path) if row["category"] == "shows" else None
+    if row["category"] == "movies":
+        name, year = _readable(row["name"])
+        return _facts(row["custom_title"] or row["title"] or name, row["imdb_id"], row["meta_year"] or year or row["year"])
+    if not episode:
+        return {}
+    # Shows/Title (Year)/Season 01/file: the nearest folder that is not a season names the series.
+    folders = [f for f in path.split("/")[:-1] if not re.fullmatch(r"(?i)(?:season|series|s)[\s._-]*\d+|specials", f)]
+    if not folders or folders[-1].casefold() in ("", "shows", "data", "tv"):
+        return {}
+    name, year = _readable(folders[-1])
+    return _facts(name, row["imdb_id"], year, episode)
+
+
+def _readable(name: Optional[str]) -> tuple:
+    """"The.Film.(2024).1080p.mkv" -> ("The Film", 2024)"""
+    name = re.sub(r"\.(?:mkv|mp4|m4v|mov|avi|webm|m2ts|ts|wmv|mpe?g)$", "", name or "", flags=re.I)
+    match = re.match(r"^(.+?)[\s._(\[-]+((?:19|20)\d{2})(?=$|[\s._)\]-])", name)
+    title = match.group(1) if match else name
+    if " " not in title:
+        title = title.replace(".", " ").replace("_", " ")
+    return title.strip(), int(match.group(2)) if match else None
 
 
 # ------------------------------------------------------------------ finding the title
