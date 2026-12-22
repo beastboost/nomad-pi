@@ -20,6 +20,7 @@
 - An update no longer blocks the next one: the scripts that Nomad makes executable are not counted as local changes. An installation that already says "Update blocked: local tracked changes need review" needs `git config core.fileMode false` once, in its folder.
 - Updates can replace the bundled icons, fonts and players again after a setup that ran as root, and a failed download no longer removes the working Hls.js.
 - An update started over SSH no longer says that OpenSSH is missing.
+- The Update button finishes again. Since the web page's admin rights were narrowed it stopped at 54%, with the new code in place but without the database migration and the restart. If it may not finish, it now stops before changing anything and says what to do.
 
 ### Validation
 - User-tested A733 H.264/HEVC playback, Plex HLS.js streaming and combined UPnP browsing. Full CI and remaining integration tests are not yet verified.

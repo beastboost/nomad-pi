@@ -64,8 +64,9 @@ Cmnd_Alias NOMAD_DIAG = /usr/bin/true, /bin/true, \
                         /usr/bin/tail -30 /var/log/minidlna/*, \
                         /usr/bin/tail -n 30 /var/log/minidlna/*
 
-# Self-update. The updater re-execs as this user and does its own privileged
-# work through the aliases above.
+# Self-update. Started without a password (the Update button), update.sh starts
+# itself again through this entry, because it changes system files that the
+# aliases above do not cover.
 Cmnd_Alias NOMAD_UPDATE = __ROOT__/update.sh, __ROOT__/setup.sh
 
 __USER__ ALL=(ALL) NOPASSWD: NOMAD_POWER, NOMAD_STORAGE, NOMAD_NETWORK, \
