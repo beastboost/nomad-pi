@@ -43,6 +43,7 @@ from app.routers.playback_quality import router as _quality_router
 from app.routers.playback_health import router as _health_router
 from app.routers.playback_subtitles import router as _subtitle_router
 from app.routers.playback_devices import router as _devices_router
+from app.routers.playback_remote import router as _remote_router
 from app.routers.playback_music import router as _music_router
 from app.routers.playback_gallery import router as _gallery_router
 from app.routers.playback_gallery_albums import router as _gallery_albums_router
@@ -180,6 +181,7 @@ for _router in (
     _subtitle_router,
     _abr_router,
     _devices_router,
+    _remote_router,
     _music_router,
     _gallery_router,
     _gallery_albums_router,

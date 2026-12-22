@@ -24,8 +24,19 @@ class DeviceRegisterRequest(BaseModel):
     current_session_id: Optional[str] = Field(default=None, max_length=100)
 
 
+class NowPlaying(BaseModel):
+    title: str = Field(max_length=300)
+    path: Optional[str] = Field(default=None, max_length=2000)
+    imdb_id: Optional[str] = Field(default=None, max_length=20)
+    who: Optional[str] = Field(default=None, max_length=120)
+    state: str = Field(default="playing", max_length=20)
+    position: float = Field(default=0, ge=0)
+    duration: float = Field(default=0, ge=0)
+
+
 class DeviceHeartbeatRequest(BaseModel):
     current_session_id: Optional[str] = Field(default=None, max_length=100)
+    now_playing: Optional[NowPlaying] = None
 
 
 class CommandAckRequest(BaseModel):
@@ -71,6 +82,11 @@ def heartbeat_playback_device(
         current_session_id=request.current_session_id,
     ):
         raise HTTPException(status_code=404, detail="Playback device is not registered")
+    if "now_playing" in request.model_fields_set:
+        now = request.now_playing
+        device_store.set_now_playing(
+            user_id=user_id, device_id=device_id, now=now.model_dump(exclude_none=True) if now else None,
+        )
     return {"status": "ok"}
 
 

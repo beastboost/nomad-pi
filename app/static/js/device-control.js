@@ -69,6 +69,8 @@
                         screen_height: window.screen?.height || null,
                         pixel_ratio: window.devicePixelRatio || 1,
                         standalone: Boolean(window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone),
+                        remote_play: true,
+                        remote_control: true,
                     },
                 }),
             });
@@ -206,6 +208,29 @@
         };
     }
 
+    /** A title somebody chose on another screen. A browser may refuse to start it before it was touched once. */
+    async function executePlay(command) {
+        const payload = command.payload || {};
+        if (!payload.path || payload.source === 'plex') throw new Error('This browser cannot play that');
+        if (Core.current && typeof stopVideo === 'function') stopVideo();
+        await playVideo(payload.path, Number(payload.position || 0));
+        if (!Core.current) throw new Error('It could not be started here');
+        await heartbeatDevice();
+        return { session_id: Core.current.id };
+    }
+
+    async function executeControl(command) {
+        const action = command.payload?.action;
+        if (!Core.current || !V?.el) throw new Error('Nothing is playing');
+        if (action === 'pause') V.el.pause();
+        else if (action === 'resume') await V.el.play();
+        else if (action === 'stop') stopVideo();
+        else throw new Error(`Unknown action ${action}`);
+        return {};
+    }
+
+    const COMMANDS = { handoff: executeHandoff, play: executePlay, control: executeControl };
+
     async function acknowledge(command, status, result) {
         try {
             await api(`/playback/devices/${encodeURIComponent(deviceId())}/commands/${encodeURIComponent(command.id)}/ack`, {
@@ -223,16 +248,17 @@
         try {
             const data = await api(`/playback/devices/${encodeURIComponent(deviceId())}/commands?limit=3`);
             for (const command of data.commands || []) {
-                if (command.command !== 'handoff') {
+                const execute = COMMANDS[command.command];
+                if (!execute) {
                     await acknowledge(command, 'rejected', { detail: `Unknown command ${command.command}` });
                     continue;
                 }
                 try {
-                    const result = await executeHandoff(command);
+                    const result = await execute(command);
                     await acknowledge(command, 'completed', result);
                 } catch (err) {
                     await acknowledge(command, 'failed', { detail: err?.message || String(err) });
-                    toast(`Playback transfer failed: ${err?.message || err}`, 'error', 6500);
+                    if (command.command === 'handoff') toast(`Playback transfer failed: ${err?.message || err}`, 'error', 6500);
                 }
             }
         } catch (err) {

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Play a film or episode on another of the household's devices, and see who is watching what (`/api/playback/remote`): Nomad's own files first, then the connected Plex server. Nomad TV 0.6.0 and later registers itself while it is open.
 - Plex movie/TV shelves, server configuration, original Range proxy and HLS.js compatible playback using Plex-side transcoding.
 - Quality requests, automatic direct-play fallback, account-level watch progress and Continue Watching.
 - Opt-in unified UPnP gateway, combining the existing MiniDLNA index with remote Plex media.

@@ -14,6 +14,10 @@ from typing import Any, Dict, List, Optional
 from app import database
 
 
+# How long a command that only makes sense right now waits for its device.
+IMMEDIATE_SECONDS = 40
+
+
 def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -38,6 +42,7 @@ class PlaybackDevice:
     current_session_id: Optional[str]
     registered_at: str
     last_seen: str
+    now_playing: Optional[Dict[str, Any]] = None
 
     def to_dict(self, *, online_seconds: int = 45) -> Dict[str, Any]:
         data = asdict(self)
@@ -45,6 +50,8 @@ class PlaybackDevice:
         data["online"] = bool(
             last and datetime.now(timezone.utc) - last <= timedelta(seconds=max(5, online_seconds))
         )
+        if not data["online"]:
+            data["now_playing"] = None  # what it played when it was last heard is not "now"
         return data
 
 
@@ -121,6 +128,12 @@ class PlaybackDeviceStore:
                         ON playback_device_commands(user_id, target_device_id, acknowledged_at, created_at);
                     """
                 )
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(playback_devices)")}
+                if "now_json" not in columns:
+                    try:
+                        conn.execute("ALTER TABLE playback_devices ADD COLUMN now_json TEXT")
+                    except sqlite3.OperationalError:  # another process was first
+                        pass
                 conn.commit()
                 self._schema_ready = True
             finally:
@@ -132,6 +145,10 @@ class PlaybackDeviceStore:
             caps = json.loads(row["capabilities_json"] or "{}")
         except (TypeError, ValueError, json.JSONDecodeError):
             caps = {}
+        try:
+            now = json.loads(row["now_json"] or "null")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            now = None
         return PlaybackDevice(
             user_id=int(row["user_id"]),
             device_id=row["device_id"],
@@ -141,6 +158,7 @@ class PlaybackDeviceStore:
             current_session_id=row["current_session_id"],
             registered_at=row["registered_at"],
             last_seen=row["last_seen"],
+            now_playing=now if isinstance(now, dict) else None,
         )
 
     @staticmethod
@@ -232,6 +250,32 @@ class PlaybackDeviceStore:
         finally:
             conn.close()
 
+    def set_now_playing(self, *, user_id: int, device_id: str, now: Optional[Dict[str, Any]]) -> None:
+        """What the device itself says it is playing; None when nothing is."""
+        self.ensure_schema()
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE playback_devices SET now_json=? WHERE user_id=? AND device_id=?",
+                (json.dumps(now, separators=(",", ":")) if now else None, int(user_id), device_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def list_all(self, limit: int = 100) -> List[PlaybackDevice]:
+        """Every account's devices, for an admin."""
+        self.ensure_schema()
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM playback_devices ORDER BY last_seen DESC LIMIT ?",
+                (max(1, min(200, int(limit))),),
+            ).fetchall()
+            return [self._device(row) for row in rows]
+        finally:
+            conn.close()
+
     def get(self, *, user_id: int, device_id: str) -> Optional[PlaybackDevice]:
         self.ensure_schema()
         conn = self._connect()
@@ -304,7 +348,12 @@ class PlaybackDeviceStore:
         limit: int = 5,
         retry_after_seconds: int = 30,
     ) -> List[PlaybackCommand]:
-        """Claim pending commands, retrying abandoned claims after a grace period."""
+        """Claim pending commands, retrying abandoned claims after a grace period.
+
+        "play" and "control" are meant for this moment: one that was not collected in time is
+        failed instead of delivered, so a film never starts by itself an hour later, and neither
+        is ever delivered twice.
+        """
         self.ensure_schema()
         retry_before = (
             datetime.now(timezone.utc) - timedelta(seconds=max(5, retry_after_seconds))
@@ -313,13 +362,26 @@ class PlaybackDeviceStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE playback_device_commands
+                SET acknowledged_at=?, status='failed', result_json=?
+                WHERE user_id=? AND target_device_id=? AND acknowledged_at IS NULL
+                  AND command IN ('play', 'control') AND created_at < ?
+                """,
+                (
+                    now, json.dumps({"detail": "The device did not answer in time"}),
+                    int(user_id), target_device_id,
+                    (datetime.now(timezone.utc) - timedelta(seconds=IMMEDIATE_SECONDS)).isoformat(),
+                ),
+            )
             rows = conn.execute(
                 """
                 SELECT * FROM playback_device_commands
                 WHERE user_id=? AND target_device_id=?
                   AND acknowledged_at IS NULL
                   AND status IN ('pending', 'claimed')
-                  AND (claimed_at IS NULL OR claimed_at < ?)
+                  AND (claimed_at IS NULL OR (claimed_at < ? AND command NOT IN ('play', 'control')))
                 ORDER BY created_at ASC
                 LIMIT ?
                 """,

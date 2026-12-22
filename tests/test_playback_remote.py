@@ -1,0 +1,217 @@
+"""Playing on another device: who may, what is found, and that nothing starts late or twice."""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from app import database
+from app.main import app
+from app.routers import auth, playback_remote as remote
+from app.services.playback.devices import PlaybackDeviceStore
+
+FULL = {"remote_play": True, "remote_plex": True, "remote_control": True}
+ALL = "/api/playback/remote"
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    store = PlaybackDeviceStore(db_path=str(tmp_path / "devices.db"))
+    monkeypatch.setattr(remote, "device_store", store)
+    from app.routers import playback_devices
+    monkeypatch.setattr(playback_devices, "device_store", store)
+    users = {1: {"id": 1, "username": "admin", "is_admin": 1}, 2: {"id": 2, "username": "sam", "is_admin": 0}, 3: {"id": 3, "username": "alex", "is_admin": 0}}
+    monkeypatch.setattr(database, "get_user_by_id", users.get)
+    monkeypatch.setattr(database, "get_all_users", lambda: list(users.values()))
+    monkeypatch.setattr(remote.plex, "config", lambda: (_ for _ in ()).throw(HTTPException(503, "no Plex")))
+    store.register(user_id=1, device_id="tv", name="Living room TV", kind="android", capabilities=FULL)
+    store.register(user_id=2, device_id="phone", name="Sam's phone", kind="android", capabilities=FULL)
+    return store
+
+
+@pytest.fixture
+def client():
+    yield TestClient(app)
+    app.dependency_overrides.pop(auth.get_current_user_id, None)
+
+
+def sign_in(user_id):
+    app.dependency_overrides[auth.get_current_user_id] = lambda: user_id
+
+
+@pytest.fixture
+def library():
+    """Rows in the real (test) database, removed afterwards."""
+    paths = []
+
+    def add(category, path, *, name=None, year=None, size=1, title=None, imdb=None):
+        paths.append(path)
+        conn = database.get_db()
+        try:
+            conn.execute("INSERT OR REPLACE INTO library_index (path, category, name, folder, size, year) VALUES (?,?,?,?,?,?)",
+                         (path, category, name or path.rsplit("/", 1)[-1], "", size, year))
+            if title or imdb:
+                conn.execute("INSERT OR REPLACE INTO file_metadata (path, title, imdb_id, year) VALUES (?,?,?,?)", (path, title, imdb, year))
+            conn.commit()
+        finally:
+            database.return_db(conn)
+
+    yield add
+    conn = database.get_db()
+    try:
+        for path in paths:
+            conn.execute("DELETE FROM library_index WHERE path=?", (path,))
+            conn.execute("DELETE FROM file_metadata WHERE path=?", (path,))
+            conn.execute("DELETE FROM progress WHERE path=?", (path,))
+        conn.commit()
+    finally:
+        database.return_db(conn)
+
+
+def find(**what):
+    found = remote.find_local(remote.PlayRequest(**what))
+    return found and found["path"]
+
+
+def test_finds_a_film_by_id_then_by_name_and_year(library):
+    library("movies", "/data/movies/Zz Kestrel (1998)/kestrel.mkv", size=5)
+    library("movies", "/data/movies/Zz Kestrel (2026)/kestrel.mkv", size=5)
+    library("movies", "/data/movies/Zz Kestrel (2026)/kestrel 4k.mkv", size=9)
+    library("movies", "/data/movies/other/whatever.mkv", title="Something else", imdb="tt7654321")
+    library("movies", "/data/movies/Zz Kestrel Returns (2026)/a.mkv")
+    assert find(title="Zz Kestrel", year=2026) == "/data/movies/Zz Kestrel (2026)/kestrel 4k.mkv"
+    assert find(title="Zz Kestrel", year=1998) == "/data/movies/Zz Kestrel (1998)/kestrel.mkv"
+    assert find(title="Zz Kestrel", imdb_id="tt7654321") == "/data/movies/other/whatever.mkv"
+    assert find(title="Zz Kestr") is None
+    assert find(title="Zz Kestrel", year=2010) is None
+
+
+def test_scene_names_accents_and_punctuation(library):
+    library("movies", "/data/movies/Zz.Amelie.2001.1080p.BluRay.mkv")
+    library("movies", "/data/movies/Zz Kings and Queens (2004).mkv")
+    library("movies", "/data/movies/Zz Kings and Queens (2004).srt")
+    assert find(title="Zz Amélie", year=2001)
+    assert find(title="Zz King's & Queens", year=2004).endswith(".mkv")
+
+
+def test_finds_the_right_episode(library):
+    library("shows", "/data/shows/Zz Marrow Lane (2024)/Season 02/Zz Marrow Lane S02E03.mkv")
+    library("shows", "/data/shows/Zz Marrow Lane (2024)/Season 02/Zz Marrow Lane S02E13.mkv")
+    want = dict(kind="series", title="Zz Marrow Lane", year=2024, season=2)
+    assert find(**want, episode=3).endswith("S02E03.mkv")
+    assert find(**want, episode=1) is None
+
+
+def test_play_reaches_the_device_once(store, client, library):
+    path = "/data/movies/Zz Kestrel (2026)/k.mkv"
+    library("movies", path)
+    sign_in(1)
+    sent = client.post(f"{ALL}/devices/tv/play", json={"title": "Zz Kestrel", "year": 2026})
+    assert sent.status_code == 202 and sent.json()["source"] == "nomad"
+    claimed = client.get("/api/playback/devices/tv/commands").json()["commands"]
+    assert [c["command"] for c in claimed] == ["play"] and claimed[0]["payload"]["path"] == path
+    assert store.claim(user_id=1, target_device_id="tv", retry_after_seconds=0) == []
+    client.post(f"/api/playback/devices/tv/commands/{claimed[0]['id']}/ack", json={"status": "completed"})
+    assert client.get(f"{ALL}/commands/{sent.json()['id']}").json()["status"] == "completed"
+
+
+def test_a_late_play_is_failed_not_delivered(store):
+    late = store.enqueue(user_id=1, target_device_id="tv", command="play", payload={"path": "x"})
+    handoff = store.enqueue(user_id=1, target_device_id="tv", command="handoff", payload={"path": "x"})
+    conn = store._connect()
+    conn.execute("UPDATE playback_device_commands SET created_at=?", ((datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),))
+    conn.commit()
+    conn.close()
+    assert [c.id for c in store.claim(user_id=1, target_device_id="tv")] == [handoff.id]
+    assert store.get_command(user_id=1, command_id=late.id).status == "failed"
+
+
+def test_an_unanswered_command_reads_as_failed(store, client):
+    command = store.enqueue(user_id=1, target_device_id="tv", command="play", payload={"path": "x"})
+    conn = store._connect()
+    conn.execute("UPDATE playback_device_commands SET created_at=?", ((datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),))
+    conn.commit()
+    conn.close()
+    sign_in(1)
+    assert client.get(f"{ALL}/commands/{command.id}").json()["status"] == "failed"
+
+
+def test_only_an_admin_reaches_other_accounts(store, client, library):
+    library("movies", "/data/movies/Zz Kestrel (2026)/k.mkv")
+    want = {"title": "Zz Kestrel", "user_id": 2}
+    sign_in(3)
+    assert client.post(f"{ALL}/devices/phone/play", json=want).status_code == 403
+    assert client.post(f"{ALL}/devices/phone/control", json={"action": "stop", "user_id": 2}).status_code == 403
+    assert client.get(f"{ALL}/devices").json()["devices"] == []
+    sign_in(1)
+    sent = client.post(f"{ALL}/devices/phone/play", json=want)
+    assert sent.status_code == 202
+    assert client.get(f"{ALL}/commands/{sent.json()['id']}?owner=2").status_code == 200
+    assert [c.command for c in store.claim(user_id=2, target_device_id="phone")] == ["play"]
+    sign_in(3)
+    assert client.get(f"{ALL}/commands/{sent.json()['id']}?owner=2").status_code == 403
+
+
+def test_who_is_playing_what(store, client):
+    sign_in(2)
+    now = {"title": "Kestrel", "who": "Sam", "state": "paused", "position": 60, "duration": 7200}
+    assert client.post("/api/playback/devices/phone/heartbeat", json={"now_playing": now}).status_code == 200
+    assert client.post("/api/playback/devices/phone/heartbeat", json={}).status_code == 200  # an older app: says nothing about it
+    sign_in(1)
+    listed = client.get(f"{ALL}/devices").json()
+    assert listed["all_accounts"] is True
+    phone = next(d for d in listed["devices"] if d["id"] == "phone")
+    assert phone["user"] == "sam" and phone["now_playing"]["who"] == "Sam" and phone["can"] == ["play", "plex", "control"]
+    sign_in(2)
+    assert [d["id"] for d in client.get(f"{ALL}/devices").json()["devices"]] == ["phone"]
+    client.post("/api/playback/devices/phone/heartbeat", json={"now_playing": None})
+    assert client.get(f"{ALL}/devices").json()["devices"][0]["now_playing"] is None
+
+
+def test_closed_and_old_apps_are_refused_with_a_reason(store, client):
+    sign_in(1)
+    store.register(user_id=1, device_id="old", name="Old phone")
+    assert "Update the Nomad app" in client.post(f"{ALL}/devices/old/play", json={"title": "Zz"}).json()["detail"]
+    conn = store._connect()
+    conn.execute("UPDATE playback_devices SET last_seen=?", ((datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),))
+    conn.commit()
+    conn.close()
+    closed = client.post(f"{ALL}/devices/tv/play", json={"title": "Zz"})
+    assert closed.status_code == 409 and "not open" in closed.json()["detail"] and closed.headers["X-Nomad-Reason"] == "closed"
+
+
+def test_plex_is_only_asked_for_an_admin_device(store, client, monkeypatch):
+    def catalog(path, params=None):
+        if path == "/library/sections":
+            return {"Directory": [{"key": "1", "type": "movie"}, {"key": "2", "type": "show"}]}
+        if path == "/library/sections/1/all":
+            return {"Metadata": [
+                {"ratingKey": "10", "title": "Zz Kestrel Returns", "year": 2026, "Media": [{"width": 1}]},
+                {"ratingKey": "11", "title": "Zz Kestrel", "year": 2026, "viewOffset": 90000, "Media": [{"width": 1920}, {"width": 3840}]}]}
+        if path == "/library/sections/2/all":
+            return {"Metadata": [{"ratingKey": "20", "title": "Zz Lane", "Guid": [{"id": "imdb://tt1234567"}]}]}
+        assert path == "/library/metadata/20/allLeaves"
+        return {"Metadata": [{"ratingKey": "21", "parentIndex": 1, "index": 1, "Media": [{}]}, {"ratingKey": "22", "parentIndex": 1, "index": 2, "Media": [{}]}]}
+
+    monkeypatch.setattr(remote.plex, "config", lambda: ("http://plex.invalid:32400", "private"))
+    monkeypatch.setattr(remote.plex, "catalog", catalog)
+    sign_in(1)
+    assert client.post(f"{ALL}/devices/tv/play", json={"title": "Zz Kestrel", "year": 2026}).json()["source"] == "plex"
+    payload = store.claim(user_id=1, target_device_id="tv")[0].payload
+    assert payload["url"] == "/api/plex/stream/11/1" and payload["position"] == 90 and "private" not in str(payload)
+    episode = remote.find_plex(remote.PlayRequest(kind="series", title="Zz Other name", imdb_id="tt1234567", season=1, episode=2))
+    assert episode["url"] == "/api/plex/stream/22/0"
+    assert client.post(f"{ALL}/devices/phone/play", json={"title": "Zz Kestrel", "user_id": 2}).headers["X-Nomad-Reason"] == "not_found"
+
+
+def test_resumes_where_the_account_left_off(store, client, library):
+    path = "/data/movies/Zz Kestrel (2026)/k.mkv"
+    library("movies", path)
+    conn = database.get_db()
+    conn.execute('INSERT OR REPLACE INTO progress (user_id, path, "current_time", duration) VALUES (1, ?, 600, 7200)', (path,))
+    conn.commit()
+    database.return_db(conn)
+    sign_in(1)
+    client.post(f"{ALL}/devices/tv/play", json={"title": "Zz Kestrel"})
+    client.post(f"{ALL}/devices/tv/play", json={"title": "Zz Kestrel", "resume": False})
+    assert [c.payload["position"] for c in store.claim(user_id=1, target_device_id="tv")] == [600, 0]
