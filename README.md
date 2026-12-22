@@ -18,11 +18,11 @@
 Nomad turns a Raspberry Pi, a Radxa board or an old PC into your own media server. Put your files on it, open it in any browser, and carry on watching where you left off. Take it travelling and it makes its own Wi-Fi hotspot, so it still works where there is no signal.
 
 <p align="center">
-  <img src="docs/images/phone-home.jpg" width="250" alt="Home screen on a phone, with Continue Watching">
+  <img src="docs/images/phone-home.jpg" width="230" alt="Home screen on a phone, with Continue Watching">
   &nbsp;
-  <img src="docs/images/phone-library.jpg" width="250" alt="Film library on a phone">
+  <img src="docs/images/phone-library.jpg" width="230" alt="Film library on a phone">
   &nbsp;
-  <img src="docs/images/phone-film.jpg" width="250" alt="A film's page on a phone">
+  <img src="docs/images/phone-film.jpg" width="230" alt="A film's page on a phone">
 </p>
 
 <p align="center"><sub>Real screens. The films and posters are made up for the demo.</sub></p>
