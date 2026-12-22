@@ -212,7 +212,8 @@ nomad_ensure_ssh() {
     # A headless Nomad appliance must remain manageable even if the web UI is
     # unavailable. Debian-family images call the OpenSSH unit "ssh"; tolerate
     # distro aliases while keeping failure non-fatal to the media service.
-    if ! command -v sshd >/dev/null 2>&1; then
+    # Debian keeps sshd in /usr/sbin, which is not in an ordinary user's PATH.
+    if ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
         echo "WARNING: OpenSSH server binary is unavailable after package installation."
         return 0
     fi

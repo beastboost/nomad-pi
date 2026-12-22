@@ -97,6 +97,8 @@ update_status 40 "Refreshing browser assets..."
 STAMP="$(git rev-parse --short HEAD 2>/dev/null || date +%s)"
 nomad_stamp_assets "$SCRIPT_DIR" "$STAMP"
 if [ -x scripts/vendor-assets.sh ]; then
+    # A setup run as root left these files unwritable for later updates.
+    nomad_sudo chown -R "$REAL_USER:$REAL_USER" "$SCRIPT_DIR/app/static/vendor" 2>/dev/null || true
     bash scripts/vendor-assets.sh || true
 fi
 nomad_install_wifi_guard "$SCRIPT_DIR"

@@ -19,8 +19,16 @@ HLS_VER="1.6.16"
 mkdir -p "$VENDOR/phosphor" "$VENDOR/inter" "$VENDOR/hls" || exit 0
 
 fetch() {
-    # fetch <url> <dest>  — returns non-zero on failure without killing the run
-    curl -fsSL --max-time 45 --retry 2 --retry-delay 2 -o "$2" "$1" 2>/dev/null
+    # fetch <url> <dest> [curl option…]  — returns non-zero on failure without
+    # killing the run. A copy that is already there stays until the new one is complete.
+    local url="$1" dest="$2"
+    shift 2
+    if curl -fsSL --max-time 45 --retry 2 --retry-delay 2 "$@" -o "$dest.part" "$url" 2>/dev/null \
+        && mv -f "$dest.part" "$dest" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$dest.part" 2>/dev/null
+    return 1
 }
 
 ok=1
@@ -51,10 +59,8 @@ done
 
 echo "Vendoring Inter…"
 INTER_CSS="$VENDOR/inter/inter.css"
-if curl -fsSL --max-time 45 \
-     -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36" \
-     -o "$INTER_CSS" \
-     "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" 2>/dev/null; then
+if fetch "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" "$INTER_CSS" \
+     -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"; then
     grep -oE "https://fonts.gstatic.com[^)]+\.woff2" "$INTER_CSS" | sort -u | while read -r url; do
         fetch "$url" "$VENDOR/inter/$(basename "$url")" || true
     done
@@ -83,13 +89,12 @@ if fetch "https://cdn.jsdelivr.net/npm/hls.js@${HLS_VER}/dist/hls.min.js" "$VEND
     echo "  Hls.js ${HLS_VER} ready"
 else
     echo "  ! could not fetch Hls.js — Safari/native HLS still works; other browsers need network fallback"
-    rm -f "$VENDOR/hls/hls.min.js"
     ok=0
 fi
 
 if [ "$ok" = "1" ]; then
     echo "Vendored assets ready in app/static/vendor/ — the UI no longer needs a CDN."
 else
-    echo "Some assets could not be vendored; the UI falls back where possible."
+    echo "Some assets could not be refreshed. Copies that were already here are kept; the UI falls back for the rest."
 fi
 exit 0
