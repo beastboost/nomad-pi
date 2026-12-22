@@ -1,9 +1,9 @@
 {
     "packageName":  "com.nomadpi.tv",
-    "versionName":  "0.6.0",
-    "versionCode":  7,
+    "versionName":  "0.7.0",
+    "versionCode":  8,
     "minSdk":  25,
-    "size":  4348111,
-    "sha256":  "db306e3da6cfbdf942224063db97c6bb928de3f9911b0315e27154f619d1f44d",
-    "notes":  "Play films and episodes on this TV from the wall panel or another Nomad screen, with pause, resume and stop. Turn it off in Settings, Play from other devices."
+    "size":  4351939,
+    "sha256":  "2d44e3e94ec3b27a4184f4a0b734930e9375f55b2daffabbc7bbe46c69cfd016",
+    "notes":  "The wall panel is now a full remote: seek, skip, next episode, audio and subtitles, and moving a film to another TV. Buttons react faster."
 }
