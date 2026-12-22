@@ -1,9 +1,9 @@
 {
-  "packageName": "com.nomadpi.tv",
-  "versionName": "0.5.0",
-  "versionCode": 6,
-  "minSdk": 25,
-  "size": 4338375,
-  "sha256": "61e29d595643f0b7aca3fdfd08048a4f48d86878e76f1c4829159299c7eeb7e7",
-  "notes": "New Home, top navigation, profiles, Plex, episodes, movie details and Settings. Discover nearby servers or enter an IP and test the connection. Fire TV search now has its own keyboard. Press Play/Pause to search."
+    "packageName":  "com.nomadpi.tv",
+    "versionName":  "0.6.0",
+    "versionCode":  7,
+    "minSdk":  25,
+    "size":  4348111,
+    "sha256":  "db306e3da6cfbdf942224063db97c6bb928de3f9911b0315e27154f619d1f44d",
+    "notes":  "Play films and episodes on this TV from the wall panel or another Nomad screen, with pause, resume and stop. Turn it off in Settings, Play from other devices."
 }
