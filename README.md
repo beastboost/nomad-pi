@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="#install"><b>Install Nomad</b></a> &nbsp;·&nbsp;
-  <a href="https://github.com/beastboost/nomad-pi/releases/latest"><b>Get the TV app</b></a> &nbsp;·&nbsp;
+  <a href="#nomad-tv"><b>Get the TV app</b></a> &nbsp;·&nbsp;
   <a href="#guides"><b>Guides</b></a>
 </p>
 
@@ -64,7 +64,7 @@ Prefer Docker? See [Nomad in Docker](docs/docker.md).
 
 The app for Fire TV and Android TV. It finds Nomad on your network by itself, and updates itself from then on.
 
-**[Download Nomad-TV.apk](https://github.com/beastboost/nomad-pi/releases/latest/download/Nomad-TV.apk)** (Android 7.1 or newer)
+**[Download Nomad TV 0.7.0](https://github.com/beastboost/nomad-pi/raw/nomad-tv-updates/Nomad-TV-0.7.0.apk)** (APK, Android 7.1 or newer)
 
 On a Fire TV, use the free **Downloader** app and enter that link. You'll be asked to allow installs from Downloader the first time.
 
