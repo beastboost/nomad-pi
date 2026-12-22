@@ -189,3 +189,50 @@
     .universal-poster { width: 46px; }
     .universal-actions .btn { flex: 1 1 auto; }
 }
+
+/* Keep the results footer usable when the episode fields and filters compete. */
+.universal-card-footer, .universal-episode { flex-wrap: wrap; }
+.universal-summary, .sheet { overflow-wrap: anywhere; }
+.sheet-head { display: flex; justify-content: flex-end; margin-bottom: 6px; }
+.sheet-close { min-height: 40px; padding-inline: 14px; }
+.sheet {
+    max-width: 680px;
+    margin-inline: auto;
+    max-height: min(90dvh, calc(100dvh - var(--safe-top) - 8px));
+    overscroll-behavior: contain;
+}
+.sheet:has(> .episode-scroll):not(.hidden) {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.sheet-head, .episode-footer { flex: none; }
+.episode-scroll { overflow-y: auto; min-height: 0; overscroll-behavior: contain; }
+.episode-footer { padding-top: 12px; border-top: 1px solid var(--color-rule); }
+#series-picker-files .list-title { white-space: normal; overflow: visible; }
+#series-picker-files .list-row { height: auto; }
+@media (max-height: 480px) {
+    .sheet { padding-bottom: calc(8px + var(--safe-bottom)); }
+    .episode-footer { padding-top: 6px; }
+}
+@media (max-height: 320px) {
+    .sheet:has(> .episode-scroll):not(.hidden) { display: block; overflow-y: auto; }
+    .episode-scroll { overflow: visible; }
+}
+.player-extras { flex-wrap: wrap; }
+.player-extras .btn { flex: 1 1 auto; padding-inline: 10px; }
+.player-heading .s { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 480px) {
+    .player-top { padding-inline: 8px; gap: 6px; }
+    .player-controls { padding-inline: 12px; gap: 10px; }
+    .player-extras .btn { min-height: 44px; padding-inline: 8px; }
+}
+@media (min-width: 521px) and (max-width: 899px) {
+    #app-shell { max-width: none; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); }
+}
+@media (min-width: 900px) and (max-width: 1100px) {
+    #app-shell { padding-left: 176px; }
+    #tabbar { width: 176px; overflow-y: auto; }
+    .sheet, #now-playing-sheet { left: 176px; }
+}
