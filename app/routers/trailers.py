@@ -167,7 +167,22 @@ def trailer_stream(
             _known.pop((kind, imdb_id), None)  # the address may have run out
         raise HTTPException(503, "The trailer could not be opened")
 
-    return StreamingResponse(_Pieces(process, first), media_type="video/x-msvideo", headers={"Cache-Control": "no-store"})
+    return _Trailer(_Pieces(process, first), media_type="video/x-msvideo", headers={"Cache-Control": "no-store"})
+
+
+class _Trailer(StreamingResponse):
+    """Ends ffmpeg as soon as the answer is over. Left to Python's garbage collection, a trailer the
+    panel had closed would keep one of the places taken, for minutes on a quiet Nomad."""
+
+    def __init__(self, pieces: "_Pieces", **options):
+        super().__init__(pieces, **options)
+        self._pieces = pieces
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._pieces.close()
 
 
 class _Pieces:

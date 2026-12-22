@@ -1,4 +1,6 @@
 """Trailers: the right one is found, only Plex's own addresses are opened, and ffmpeg never stays behind."""
+import asyncio
+import gc
 import subprocess
 import time
 
@@ -113,6 +115,41 @@ def test_streams_and_always_ends_ffmpeg(client, plex, monkeypatch):
     assert all(process.poll() is not None for process in started)
     assert trailers._running.acquire(blocking=False) and trailers._running.acquire(blocking=False)
     trailers._running.release(), trailers._running.release()
+
+
+@pytest.mark.parametrize("panel_reads", [True, False])
+def test_ends_ffmpeg_at_once_when_the_panel_leaves(plex, monkeypatch, panel_reads):
+    started = []
+    real = subprocess.Popen
+    monkeypatch.setattr(trailers.subprocess, "Popen", lambda command, **options: started.append(
+        real(["sh", "-c", "while :; do printf xxxxxxxxxxxxxxxx; done"], **options)) or started[-1])
+
+    async def watch():
+        left = asyncio.Event()
+
+        async def receive():
+            await left.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                asyncio.get_running_loop().call_later(0.05, left.set)
+                await asyncio.sleep(0 if panel_reads else 60)
+
+        answer = trailers.trailer_stream(imdb_id=FILM["imdb_id"], kind="movie", title=FILM["title"], year=FILM.get("year"), width=720, height=400, fps=24, quality=6, _=1)
+        await asyncio.wait_for(answer({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send), 5)
+        return answer  # still held on to, as a server may
+
+    answer = None
+    gc.disable()  # it must not depend on this
+    try:
+        answer = asyncio.run(watch())
+        assert started[0].poll() is not None
+        assert trailers._running.acquire(blocking=False) and trailers._running.acquire(blocking=False)
+        trailers._running.release(), trailers._running.release()
+    finally:
+        gc.enable()
+        del answer
 
 
 def test_sizes_fit_the_decoder(client, plex):
