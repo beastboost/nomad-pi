@@ -204,6 +204,8 @@ echo "Stamping browser assets with $STAMP..."
 nomad_stamp_assets "$CURRENT_DIR" "$STAMP"
 if [ -x scripts/vendor-assets.sh ]; then
     bash scripts/vendor-assets.sh || true
+    # Later updates run as this user and have to be able to replace them.
+    nomad_sudo chown -R "$REAL_USER:$REAL_USER" "$CURRENT_DIR/app/static/vendor" 2>/dev/null || true
 fi
 nomad_install_wifi_guard "$CURRENT_DIR"
 

@@ -4,6 +4,8 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
+# Asked by this script itself, below: "may I be started like this?"
+[ "${1:-}" = "--can-run" ] && exit 0
 NOMAD_ROOT="$SCRIPT_DIR"
 REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
 STATUS_FILE="/tmp/nomad-pi-update.json"
@@ -27,8 +29,25 @@ print(json.dumps({
 PY
     fi
     chmod 644 "$tmp_file" 2>/dev/null || true
+    # The web server removes the previous status, so it has to own it.
+    [ "$(id -u)" -ne 0 ] || chown "$REAL_USER" "$tmp_file" 2>/dev/null || true
     mv -f "$tmp_file" "$STATUS_FILE" 2>/dev/null || sudo mv -f "$tmp_file" "$STATUS_FILE" 2>/dev/null || true
 }
+
+# The Update button has nobody to ask for a password, and many steps below change
+# system files. The sudoers policy allows this script as a whole, so start again
+# through it. Without that, stop here: halfway, the new code would be in place
+# without its database migration and restart.
+if [ "$(id -u)" -ne 0 ]; then
+    chmod +x "$SCRIPT_DIR/update.sh" 2>/dev/null || true
+    if sudo -n "$SCRIPT_DIR/update.sh" --can-run >/dev/null 2>&1; then
+        exec sudo -n "$SCRIPT_DIR/update.sh"
+    elif ! { : < /dev/tty; } 2>/dev/null; then
+        update_status 1 "Update needs your password once: run 'bash update.sh' in the Nomad folder over SSH"
+        echo "ERROR: not allowed to update without a password, and there is no terminal to ask on." >&2
+        exit 1
+    fi
+fi
 
 if [ ! -f scripts/install-common.sh ]; then
     update_status 1 "Update helper missing"
@@ -97,7 +116,9 @@ update_status 40 "Refreshing browser assets..."
 STAMP="$(git rev-parse --short HEAD 2>/dev/null || date +%s)"
 nomad_stamp_assets "$SCRIPT_DIR" "$STAMP"
 if [ -x scripts/vendor-assets.sh ]; then
-    bash scripts/vendor-assets.sh || true
+    # A setup run as root left these files unwritable for later updates.
+    nomad_sudo chown -R "$REAL_USER:$REAL_USER" "$SCRIPT_DIR/app/static/vendor" 2>/dev/null || true
+    nomad_as_user "$REAL_USER" bash scripts/vendor-assets.sh || true
 fi
 nomad_install_wifi_guard "$SCRIPT_DIR"
 
@@ -201,6 +222,9 @@ rm -f "$SERVICE_TMP"
 nomad_sudo systemctl daemon-reload
 nomad_sudo systemctl enable nomad-pi.service
 
+# What this script wrote as root stays replaceable for the Nomad user.
+nomad_sudo chown "$REAL_USER:$REAL_USER" update.log .requirements_hash data/.previous_update_commit 2>/dev/null || true
+
 update_status 96 "Update complete; scheduling restart..."
 echo "" >> update.log
 echo "============================================================" >> update.log
@@ -213,14 +237,7 @@ echo "============================================================" >> update.lo
 
 # Defer the restart so the HTTP request that launched update.sh can return its
 # final status instead of killing itself mid-response.
-RESTART_SCRIPT="/tmp/restart_nomad_pi.sh"
-cat > "$RESTART_SCRIPT" <<'EOF'
-#!/bin/bash
-sleep 2
-sudo -n systemctl restart nomad-pi.service
-EOF
-chmod +x "$RESTART_SCRIPT"
-nohup "$RESTART_SCRIPT" >/dev/null 2>&1 &
+nohup bash -c 'sleep 2; sudo -n systemctl restart nomad-pi.service' >/dev/null 2>&1 &
 
 update_status 100 "Update complete! Restarting Nomad..."
 echo "Nomad Pi update complete."

@@ -163,6 +163,7 @@ def test_who_is_playing_what(store, client):
     assert listed["all_accounts"] is True
     phone = next(d for d in listed["devices"] if d["id"] == "phone")
     assert phone["user"] == "sam" and phone["now_playing"]["who"] == "Sam" and phone["can"] == ["play", "plex", "control"]
+    assert datetime.now(timezone.utc) - datetime.fromisoformat(phone["last_seen"]) < timedelta(minutes=1)
     sign_in(2)
     assert [d["id"] for d in client.get(f"{ALL}/devices").json()["devices"]] == ["phone"]
     client.post("/api/playback/devices/phone/heartbeat", json={"now_playing": None})

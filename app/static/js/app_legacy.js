@@ -285,16 +285,41 @@ function closeDialog(result) {
     if (_dialogResolve) { _dialogResolve(result); _dialogResolve = null; }
 }
 
+let sheetTrigger = null;
 function openSheet(html) {
     const sheet = $('#sheet');
-    sheet.innerHTML = `<div class="sheet-grip"></div>${html}`;
+    if (sheet.classList.contains('hidden')) sheetTrigger = document.activeElement;
+    $('#toast-stack').replaceChildren();
+    sheet.innerHTML = '<div class="sheet-head"><button type="button" class="btn sheet-close" aria-label="Dismiss panel">Close</button></div>' + html;
+    sheet.querySelector('.sheet-close').onclick = closeSheet;
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-modal', 'true');
+    sheet.setAttribute('aria-label', sheet.querySelector('.kicker')?.textContent.trim() || 'Options');
     sheet.classList.remove('hidden');
     $('#sheet-scrim').classList.remove('hidden');
+    sheet.scrollTop = 0;
+    sheet.querySelector('.sheet-close').focus({ preventScroll: true });
 }
 function closeSheet() {
     $('#sheet').classList.add('hidden');
     $('#sheet-scrim').classList.add('hidden');
+    if (sheetTrigger?.isConnected) sheetTrigger.focus({ preventScroll: true });
+    sheetTrigger = null;
 }
+
+document.addEventListener('keydown', event => {
+    if (event.key !== 'Tab' || !$('#dialog-wrap').classList.contains('hidden')) return;
+    const sheet = $('#sheet');
+    if (sheet.classList.contains('hidden')) return;
+    const controls = [...sheet.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')]
+        .filter(el => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length);
+    const first = controls[0], last = controls.at(-1);
+    if (!first || !sheet.contains(document.activeElement) ||
+        document.activeElement === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+    }
+});
 
 function setToggle(btn, on, icon) {
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -1370,10 +1395,10 @@ async function grabTorrent(index) {
       <div class="kicker" style="margin-bottom:10px">Adding to the Pi</div>
       <div style="font-size:14px;line-height:1.5;margin-bottom:14px;word-break:break-word">${escapeHtml(r.name || '')}</div>
       <div class="bar bar-lg"><span id="grab-bar" style="width:8%"></span></div>
-      <div id="grab-status" style="font-size:13px;color:var(--text-70);margin-top:10px">Asking the provider for this release…</div>`);
+      <div id="grab-status" role="status" style="font-size:13px;color:var(--text-70);margin-top:10px">Asking the provider for this release…</div>`);
 
+    const s = $('#grab-status'), b = $('#grab-bar');
     const setStatus = (msg, pct) => {
-        const s = $('#grab-status'), b = $('#grab-bar');
         if (s) s.textContent = msg;
         if (b && pct != null) b.style.width = `${pct}%`;
     };
@@ -1396,8 +1421,8 @@ async function grabTorrent(index) {
                 ? 'The provider is still caching this release. It is not instantly available — try a cached result, or add it again in a few minutes.'
                 : (m.message || 'The provider returned no downloadable links for this release.');
             setStatus(why, 100);
-            $('#grab-bar').style.background = 'var(--color-accent-400)';
-            toast('Nothing to download yet', 'warn', 7000);
+            b.style.background = 'var(--color-accent-400)';
+            if (!s?.getClientRects().length) toast(why, 'warn', 7000);
             return;
         }
 
@@ -1425,17 +1450,18 @@ async function grabTorrent(index) {
         }
 
         if (queued) {
+            if (!s?.getClientRects().length) return;
             closeSheet();
             toast(`${queued} file${queued === 1 ? '' : 's'} downloading to the Pi`, 'success', 5000);
             S.dl = 'active';
             goTab('downloads');
         } else {
             setStatus(`Could not start any downloads (${failed} failed). Check the provider key in Server › API keys.`, 100);
-            toast('Download could not be started', 'error', 7000);
+            if (!s?.getClientRects().length) toast('Download could not be started', 'error', 7000);
         }
     } catch (e) {
         setStatus(e.message || 'Could not add that release.', 100);
-        toast(e.message || 'Could not add that release', 'error', 7000);
+        if (!s?.getClientRects().length) toast(e.message || 'Could not add that release', 'error', 7000);
     }
 }
 

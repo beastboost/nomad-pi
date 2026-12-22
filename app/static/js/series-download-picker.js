@@ -182,6 +182,7 @@
         ).join('');
 
         openSheet(`
+          <div class="episode-scroll">
           <div class="kicker" style="margin-bottom:5px">Choose episodes</div>
           <div style="font-size:17px;font-weight:600;line-height:1.3">${escapeHtml(title.title || entry.release?.name || 'Series')}</div>
           <div class="facts-note" style="text-align:left;margin-top:6px">
@@ -196,11 +197,12 @@
             <button class="btn" type="button" data-series-select="none">None</button>
           </div>
 
-          <div id="series-picker-files" class="list" style="max-height:min(48vh,520px);overflow:auto;border-radius:12px">
+          <div id="series-picker-files" class="list" style="border-radius:12px">
             ${groupedFileRows(files)}
           </div>
 
-          <div style="position:sticky;bottom:0;background:var(--bg, #0d0d0f);padding-top:13px;margin-top:8px">
+          </div>
+          <div class="episode-footer">
             <div id="series-picker-summary" style="font-size:13px;color:var(--text-70);margin-bottom:9px"></div>
             <button class="btn btn-primary btn-block" id="series-picker-download" type="button" style="min-height:48px"></button>
           </div>`);
@@ -233,15 +235,15 @@
           <div style="font-size:16px;margin-bottom:10px">${escapeHtml(entry.title?.title || entry.release?.name || 'Series')}</div>
           <div class="facts-note" style="text-align:left">Reading the provider file manifest before anything is downloaded…</div>
           <div class="bar" style="margin-top:14px"><span style="width:35%"></span></div>`);
+        const pending = $('#sheet .kicker');
         try {
             const manifest = await inspectEntry(entry);
-            pickerSheet(entry, manifest);
+            if (pending?.getClientRects().length) pickerSheet(entry, manifest);
         } catch (err) {
-            const sheet = $('#sheet');
-            if (sheet) sheet.innerHTML = `
+            if (!pending?.getClientRects().length) return;
+            openSheet(`
               <div class="kicker" style="margin-bottom:8px">Could not inspect release</div>
-              <div class="facts-note" style="text-align:left">${escapeHtml(err?.message || 'Provider manifest failed')}</div>`;
-            toast(err?.message || 'Could not inspect release', 'error', 7000);
+              <div class="facts-note" style="text-align:left">${escapeHtml(err?.message || 'Provider manifest failed')}</div>`);
         }
     }
 
@@ -293,6 +295,7 @@
                 queued++;
             }
 
+            if (!status?.getClientRects().length) return;
             closeSheet();
             toast(`${queued} episode${queued === 1 ? '' : 's'} queued with clean series folders`, 'success', 5000);
             if (queued && typeof goTab === 'function') {
@@ -301,9 +304,10 @@
             }
         } catch (err) {
             state.busy = false;
-            if (status) status.textContent = err?.message || 'Could not queue selected episodes';
             updateSummary();
-            toast(err?.message || 'Could not queue selected episodes', 'error', 7000);
+            const message = err?.message || 'Could not queue selected episodes';
+            if (status?.getClientRects().length) status.textContent = message;
+            else toast(message, 'error', 7000);
         }
     }
 

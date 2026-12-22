@@ -68,6 +68,9 @@ nomad_configure_git() {
     local user="$1"
     local repo="$2"
     nomad_as_user "$user" git config --global --add safe.directory "$repo" 2>/dev/null || true
+    # Setup and update make the scripts executable. Without this, git counts that
+    # as local edits and check_update_tree.py blocks the next update.
+    nomad_as_user "$user" git -C "$repo" config core.fileMode false 2>/dev/null || true
     nomad_as_user "$user" git config --global --unset http.sslBackend 2>/dev/null || true
     nomad_as_user "$user" git config --global http.sslVerify true 2>/dev/null || true
     nomad_as_user "$user" git config --global http.version HTTP/1.1 2>/dev/null || true
@@ -209,7 +212,8 @@ nomad_ensure_ssh() {
     # A headless Nomad appliance must remain manageable even if the web UI is
     # unavailable. Debian-family images call the OpenSSH unit "ssh"; tolerate
     # distro aliases while keeping failure non-fatal to the media service.
-    if ! command -v sshd >/dev/null 2>&1; then
+    # Debian keeps sshd in /usr/sbin, which is not in an ordinary user's PATH.
+    if ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
         echo "WARNING: OpenSSH server binary is unavailable after package installation."
         return 0
     fi

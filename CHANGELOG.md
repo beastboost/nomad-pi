@@ -5,6 +5,7 @@
 ### Added
 - Play a film or episode on another of the household's devices, and see who is watching what (`/api/playback/remote`): Nomad's own files first, then the connected Plex server. Nomad TV 0.6.0 and later registers itself while it is open.
 - Who is watching names the series, episode and IMDb ID of what was started on the device itself, and gives the position as it is now.
+- `/api/playback/remote/devices` says when each device was last seen (`last_seen`), so that Media Mount can leave out the ones no longer used.
 - The read-only catalogues that Nomad TV uses (`/api/tv`), until now added by hand on the server.
 - Plex movie/TV shelves, server configuration, original Range proxy and HLS.js compatible playback using Plex-side transcoding.
 - Quality requests, automatic direct-play fallback, account-level watch progress and Continue Watching.
@@ -15,6 +16,12 @@
 - Expire abandoned Cedar and Plex playback sessions; preserve direct play for compatible files.
 - Native copy/remux preparation, offline playback recovery and hardware diagnostics.
 - Preserve MiniDLNA isolation on appliance upgrades; document migration, rollback and trust boundaries.
+
+### Fixed
+- An update no longer blocks the next one: the scripts that Nomad makes executable are not counted as local changes. An installation that already says "Update blocked: local tracked changes need review" needs `git config core.fileMode false` once, in its folder.
+- Updates can replace the bundled icons, fonts and players again after a setup that ran as root, and a failed download no longer removes the working Hls.js.
+- An update started over SSH no longer says that OpenSSH is missing.
+- The Update button finishes again. Since the web page's admin rights were narrowed it stopped at 54%, with the new code in place but without the database migration and the restart. If it may not finish, it now stops before changing anything and says what to do.
 
 ### Validation
 - User-tested A733 H.264/HEVC playback, Plex HLS.js streaming and combined UPnP browsing. Full CI and remaining integration tests are not yet verified.
