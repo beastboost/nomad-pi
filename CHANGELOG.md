@@ -5,6 +5,8 @@
 ### Added
 - Play a film or episode on another of the household's devices, and see who is watching what (`/api/playback/remote`): Nomad's own files first, then the connected Plex server. Nomad TV 0.6.0 and later registers itself while it is open.
 - Who is watching names the series, episode and IMDb ID of what was started on the device itself, and gives the position as it is now.
+- The remote can also seek, skip, change audio and subtitles, go to the next or previous episode, and move what is playing to another device (`/move`). `/continue` lists what is half watched.
+- Trailers for a wall panel (`/api/playback/remote/trailer`), found at Plex and sent as pictures a small chip can decode. Needs ffmpeg and the Plex connection.
 - `/api/playback/remote/devices` says when each device was last seen (`last_seen`), so that Media Mount can leave out the ones no longer used.
 - The read-only catalogues that Nomad TV uses (`/api/tv`), until now added by hand on the server.
 - Plex movie/TV shelves, server configuration, original Range proxy and HLS.js compatible playback using Plex-side transcoding.

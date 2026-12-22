@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import asyncio
+import time
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from app.routers.auth import get_current_user_id
@@ -24,6 +27,12 @@ class DeviceRegisterRequest(BaseModel):
     current_session_id: Optional[str] = Field(default=None, max_length=100)
 
 
+class Track(BaseModel):
+    id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9._:-]+$")
+    name: str = Field(max_length=120)
+    on: bool = False
+
+
 class NowPlaying(BaseModel):
     title: str = Field(max_length=300)
     path: Optional[str] = Field(default=None, max_length=2000)
@@ -32,6 +41,8 @@ class NowPlaying(BaseModel):
     state: str = Field(default="playing", max_length=20)
     position: float = Field(default=0, ge=0)
     duration: float = Field(default=0, ge=0)
+    audio: Optional[List[Track]] = Field(default=None, max_length=40)
+    subtitles: Optional[List[Track]] = Field(default=None, max_length=40)
 
 
 class DeviceHeartbeatRequest(BaseModel):
@@ -101,11 +112,23 @@ def list_playback_devices(
 
 
 @router.get("/devices/{device_id}/commands")
-def claim_playback_commands(
+async def claim_playback_commands(
     device_id: str,
     limit: int = Query(default=5, ge=1, le=20),
+    wait: float = Query(default=0, ge=0, le=20),
     user_id: int = Depends(get_current_user_id),
 ):
+    """With wait, the answer is held back until there is something to do, or that many seconds passed."""
+    until = time.monotonic() + wait
+    answer = await run_in_threadpool(_claim, device_id, limit, user_id)
+    while not answer["commands"] and time.monotonic() < until:
+        await asyncio.sleep(0.2)
+        if await run_in_threadpool(device_store.has_new, user_id=user_id, target_device_id=device_id):
+            answer = await run_in_threadpool(_claim, device_id, limit, user_id)
+    return answer
+
+
+def _claim(device_id: str, limit: int, user_id: int) -> Dict[str, Any]:
     device = device_store.get(user_id=user_id, device_id=device_id)
     if not device:
         raise HTTPException(status_code=404, detail="Playback device is not registered")
@@ -138,7 +161,19 @@ def acknowledge_playback_command(
     )
     if not command:
         raise HTTPException(status_code=404, detail="Playback command not found")
+    _finish_move(command)
     return {"command": command.to_dict()}
+
+
+def _finish_move(command) -> None:
+    """A film sent on to another device stops on the first one once it plays on the second, not before."""
+    left = command.payload.get("moved_from") if command.command == "play" and command.status == "completed" else None
+    if not isinstance(left, dict):
+        return
+    device = device_store.get(user_id=int(left["user_id"]), device_id=left["device_id"])
+    now = device.to_dict()["now_playing"] if device else None
+    if now and now.get("path") == command.payload.get("path"):  # and not when something else is on there by now
+        device_store.enqueue(user_id=device.user_id, target_device_id=device.device_id, command="control", payload={"action": "stop"})
 
 
 @router.get("/commands/{command_id}")

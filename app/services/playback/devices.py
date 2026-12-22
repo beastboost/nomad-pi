@@ -355,6 +355,18 @@ class PlaybackDeviceStore:
         finally:
             conn.close()
 
+    def has_new(self, *, user_id: int, target_device_id: str) -> bool:
+        """Whether something waits to be collected; cheap enough to ask a few times a second."""
+        self.ensure_schema()
+        conn = self._connect()
+        try:
+            return conn.execute(
+                "SELECT 1 FROM playback_device_commands WHERE user_id=? AND target_device_id=? AND acknowledged_at IS NULL AND claimed_at IS NULL LIMIT 1",
+                (int(user_id), target_device_id),
+            ).fetchone() is not None
+        finally:
+            conn.close()
+
     def claim(
         self,
         *,

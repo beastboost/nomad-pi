@@ -416,6 +416,8 @@ app.include_router(tmdb.router)  # TMDB integration (has its own auth)
 app.include_router(playback.router)  # Nomad Pi 2.x playback planning core
 from app.routers import plex_provider
 app.include_router(plex_provider.router)
+from app.routers import trailers
+app.include_router(trailers.router)
 from app.routers import tv_discovery
 app.include_router(tv_discovery.router)  # Nomad TV catalogues (has its own auth)
 

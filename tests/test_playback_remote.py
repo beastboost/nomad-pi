@@ -1,4 +1,5 @@
 """Playing on another device: who may, what is found, and that nothing starts late or twice."""
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -258,11 +259,14 @@ def test_a_plex_episode_names_its_series(store, client, fresh, monkeypatch):
     items = {"/library/metadata/22": {"type": "episode", "title": "Half Loop", "grandparentTitle": "Zz Kestrel", "grandparentRatingKey": "20",
                                       "parentIndex": 1, "index": 2, "year": 2023, "Guid": [{"id": "imdb://tt9999999"}]},
              "/library/metadata/20": {"type": "show", "title": "Zz Kestrel", "year": 2022, "Guid": [{"id": "imdb://tt1234567"}]}}
+    leaves = [{"ratingKey": str(key), "parentIndex": season, "index": episode, "Media": [{"width": 1920}]}
+              for key, season, episode in ((9, 0, 1), (21, 1, 1), (22, 1, 2), (31, 2, 1))]
+    items.update({f"/library/metadata/{e['ratingKey']}": e for e in leaves if e["ratingKey"] != "22"})
     asked = []
 
     def catalog(path, params=None):
         asked.append(path)
-        return {"Metadata": [items[path]]}
+        return {"Metadata": leaves if path.endswith("/allLeaves") else [items[path]]}
 
     monkeypatch.setattr(remote.plex, "catalog", catalog)
     playing(client, "plex:22", "Half Loop")
@@ -272,7 +276,15 @@ def test_a_plex_episode_names_its_series(store, client, fresh, monkeypatch):
             break
         time.sleep(0.02)
     assert (now["title"], now["episode_title"], now["imdb_id"], now["year"]) == ("Zz Kestrel S01E02", "Half Loop", "tt1234567", 2022)
-    assert len(asked) == 2  # and not again for every look
+    assert len(asked) == 3  # and not again for every look
+    assert "next" in now["can"] and "previous" in now["can"] and "next" not in now
+
+    # The next one after the season's last is the next season's first, never a special.
+    assert client.post(ALL + "/devices/tv/control", json={"action": "next"}).status_code == 202
+    sent = store.claim(user_id=1, target_device_id="tv")[0]
+    assert sent.command == "play" and sent.payload["position"] == 0
+    assert (sent.payload["path"], sent.payload["title"], sent.payload["imdb_id"]) == ("plex:31", "Zz Kestrel S02E01", "tt1234567")
+    assert sent.payload["url"] == "/api/plex/stream/31/0"
 
     # An ordinary account cannot read titles out of Plex by claiming to play them.
     assert remote._known_about("plex:22", False) == {}
@@ -303,3 +315,115 @@ def test_the_position_moves_on_while_it_plays(store, client, fresh):
     assert replace(device, now_playing=now).to_dict()["now_playing"]["position"] == pytest.approx(68, abs=0.5)
     assert replace(device, now_playing={**now, "position": 98.0}).to_dict()["now_playing"]["position"] == 100
     assert replace(device, now_playing={**now, "state": "paused"}).to_dict()["now_playing"] == {k: v for k, v in {**now, "state": "paused"}.items() if k != "told_at"}
+
+
+# ------------------------------------------------------------------ the rest of a remote control
+
+NEW = {**FULL, "remote_actions": ["seek", "skip", "audio", "subtitles", "dance"]}
+
+
+def control(client, device="tv", **what):
+    return client.post(f"{ALL}/devices/{device}/control", json=what)
+
+
+def test_seek_skip_and_tracks_reach_an_app_that_knows_them(store, client, fresh):
+    sign_in(1)
+    playing(client, "/data/movies/x.mkv", "X")
+    assert told(client)["can"] == ["pause", "resume", "stop"]
+    old = control(client, action="seek", position=60)
+    assert old.status_code == 409 and old.headers["X-Nomad-Reason"] == "outdated"
+
+    store.register(user_id=1, device_id="tv", name="Living room TV", kind="tv", capabilities=NEW)
+    tracks = [{"id": "a1.0", "name": "English 5.1", "on": True}, {"id": "a2.0", "name": "French"}]
+    playing(client, "/data/movies/x.mkv", "X", audio=tracks, subtitles=[])
+    now = told(client)
+    assert now["can"] == ["pause", "resume", "stop", "seek", "skip", "audio", "subtitles"]
+    assert now["audio"][0] == tracks[0] and now["subtitles"] == []
+    for what in ({"action": "seek", "position": 61.5}, {"action": "skip", "seconds": -30}, {"action": "audio", "track": "a2.0"}, {"action": "subtitles", "track": "off"}):
+        assert control(client, **what).status_code == 202
+        assert store.claim(user_id=1, target_device_id="tv")[0].payload == what
+    for bad in ({"action": "seek"}, {"action": "skip"}, {"action": "audio"}, {"action": "audio", "track": "off"}):
+        assert control(client, **bad).status_code == 400
+    for bad in ({"action": "dance"}, {"action": "seek", "position": -1}, {"action": "audio", "track": "a b"}):
+        assert control(client, **bad).status_code == 422
+    assert store.claim(user_id=1, target_device_id="tv") == []
+
+
+def test_next_among_local_files(store, client, library, fresh):
+    sign_in(1)
+    at = "/data/shows/Zz Kestrel (2022)/Season 01/zz.kestrel.s01e0%d.mkv"
+    for n in (1, 2):
+        library("shows", at % n)
+    library("shows", "/data/shows/Zz Kestrel (2022) Extra/Season 01/other.s01e03.mkv")
+    playing(client, at % 1, "x")
+    assert "next" in told(client)["can"] and "previous" not in told(client)["can"]
+    assert control(client, action="next").status_code == 202
+    assert store.claim(user_id=1, target_device_id="tv")[0].payload["path"] == at % 2
+    playing(client, at % 2, "x")
+    last = control(client, action="next")
+    assert last.status_code == 409 and last.headers["X-Nomad-Reason"] == "not_found"
+    client.post("/api/playback/devices/tv/heartbeat", json={"now_playing": None})
+    assert control(client, action="next").headers["X-Nomad-Reason"] == "gone"
+
+
+def test_move_stops_the_first_device_only_once_the_second_plays(store, client, fresh):
+    sign_in(1)
+    playing(client, "/data/movies/x.mkv", "X", position=600, duration=6000)
+    move = lambda **to: client.post(f"{ALL}/devices/tv/move", json=to)
+    assert move(to="tv").status_code == 400
+    assert move(to="nobody").headers["X-Nomad-Reason"] == "no_device"
+    sent = move(to="phone", to_user_id=2)
+    assert sent.status_code == 202 and sent.json()["user_id"] == 2
+    play = store.claim(user_id=2, target_device_id="phone")[0]
+    assert play.payload["path"] == "/data/movies/x.mkv" and 600 <= play.payload["position"] < 605
+    assert store.claim(user_id=1, target_device_id="tv") == []
+
+    sign_in(2)
+    ack = f"/api/playback/devices/phone/commands/{play.id}/ack"
+    assert client.post(ack, json={"status": "failed"}).status_code == 200
+    assert store.claim(user_id=1, target_device_id="tv") == []
+    assert client.post(ack, json={"status": "completed"}).status_code == 200
+    assert store.claim(user_id=1, target_device_id="tv")[0].payload == {"action": "stop"}
+    # Somebody else's TV cannot be emptied by an ordinary account.
+    assert client.post(f"{ALL}/devices/tv/move", json={"user_id": 1, "to": "phone"}).status_code == 403
+
+
+def test_a_move_leaves_what_was_started_meanwhile_alone(store, client, fresh):
+    sign_in(1)
+    store.register(user_id=1, device_id="tv2", name="Bedroom", kind="tv", capabilities=FULL)
+    playing(client, "/data/movies/x.mkv", "X", position=600)
+    assert client.post(f"{ALL}/devices/tv/move", json={"to": "tv2"}).status_code == 202
+    play = store.claim(user_id=1, target_device_id="tv2")[0]
+    playing(client, "/data/movies/another.mkv", "Another")
+    client.post(f"/api/playback/devices/tv2/commands/{play.id}/ack", json={"status": "completed"})
+    assert store.claim(user_id=1, target_device_id="tv") == []
+
+
+def test_continue_lists_what_is_half_watched(store, client, library, fresh):
+    sign_in(1)
+    show, film, done = "/data/shows/Zz Kestrel (2022)/Season 01/k.s01e02.mkv", "/data/movies/Zz.Film.2024.mkv", "/data/movies/Zz.Done.2024.mkv"
+    library("shows", show, imdb="tt1234567", title="Zz Kestrel")
+    library("movies", film)
+    library("movies", done)
+    conn = database.get_db()
+    try:
+        for path, position, when in ((show, 600, "2026-12-22 19:00:00"), (film, 900, "2026-12-21 19:00:00"), (done, 5900, "2026-12-22 20:00:00")):
+            conn.execute('INSERT OR REPLACE INTO progress (user_id, path, "current_time", duration, last_played) VALUES (1,?,?,6000,?)', (path, position, when))
+        conn.commit()
+    finally:
+        database.return_db(conn)
+    items = [i for i in client.get(ALL + "/continue").json()["items"] if i["title"].startswith("Zz")]
+    assert [(i["title"], i["kind"], i.get("season"), i.get("episode"), i["position"]) for i in items] == [("Zz Kestrel", "series", 1, 2, 600), ("Zz Film", "movie", None, None, 900)]
+    assert items[0]["imdb_id"] == "tt1234567" and items[1]["year"] == 2024
+
+
+def test_a_waiting_device_gets_a_command_at_once(store, client, fresh):
+    sign_in(1)
+    at = "/api/playback/devices/tv/commands"
+    started = time.monotonic()
+    assert client.get(at, params={"wait": 0.5}).json() == {"commands": []}
+    assert 0.4 < time.monotonic() - started < 2
+    threading.Timer(0.4, lambda: store.enqueue(user_id=1, target_device_id="tv", command="control", payload={"action": "pause"})).start()
+    started = time.monotonic()
+    assert client.get(at, params={"wait": 10}).json()["commands"][0]["payload"] == {"action": "pause"}
+    assert time.monotonic() - started < 2
