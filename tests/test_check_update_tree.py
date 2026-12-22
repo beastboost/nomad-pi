@@ -1,5 +1,6 @@
 """In-place updates must not erase user edits to tracked files."""
 import importlib.util
+import os
 import subprocess
 from pathlib import Path
 
@@ -51,3 +52,18 @@ def test_changed_javascript_beyond_stamp_is_rejected(repo):
 def test_deleted_generated_file_is_rejected(repo):
     (repo / "app/static/index.html").unlink()
     assert update_guard.unsafe_changes(repo) == ["app/static/index.html"]
+
+
+def test_scripts_made_executable_do_not_block_the_next_update(repo, tmp_path):
+    """setup.sh and update.sh both run chmod +x on the scripts."""
+    script = repo / "app/main.py"
+    common = Path(__file__).resolve().parents[1] / "scripts/install-common.sh"
+    git(repo, "config", "core.fileMode", "true")
+    script.chmod(0o755)
+    assert update_guard.unsafe_changes(repo) == ["app/main.py"]
+
+    subprocess.run(["bash", "-c", '. "$1" && nomad_configure_git "" "$2"', "test", str(common), str(repo)],
+                   check=True, env={**os.environ, "HOME": str(tmp_path)}, stdout=subprocess.DEVNULL)
+    assert update_guard.unsafe_changes(repo) == []
+    script.write_text("print('my fixes')\n")
+    assert update_guard.unsafe_changes(repo) == ["app/main.py"]

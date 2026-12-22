@@ -68,6 +68,9 @@ nomad_configure_git() {
     local user="$1"
     local repo="$2"
     nomad_as_user "$user" git config --global --add safe.directory "$repo" 2>/dev/null || true
+    # Setup and update make the scripts executable. Without this, git counts that
+    # as local edits and check_update_tree.py blocks the next update.
+    nomad_as_user "$user" git -C "$repo" config core.fileMode false 2>/dev/null || true
     nomad_as_user "$user" git config --global --unset http.sslBackend 2>/dev/null || true
     nomad_as_user "$user" git config --global http.sslVerify true 2>/dev/null || true
     nomad_as_user "$user" git config --global http.version HTTP/1.1 2>/dev/null || true

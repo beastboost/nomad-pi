@@ -85,6 +85,7 @@ def household_devices(user_id: int = Depends(get_current_user_id)):
             "name": device.name,
             "kind": device.kind,
             "online": data["online"],
+            "last_seen": device.last_seen,
             # What the device can be asked to do; the ones that do not say are older apps.
             "can": [c for c in ("play", "plex", "control") if device.capabilities.get(f"remote_{c}") is True],
             "now_playing": now,
