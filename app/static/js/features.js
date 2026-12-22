@@ -396,7 +396,7 @@ async function waitForServerThenReload(maxWaitMs = 180000) {
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
-   Now-playing broadcast for external displays (DASHBOARD_API.md)
+   Now-playing broadcast for external displays (docs/dashboard-api.md)
    ══════════════════════════════════════════════════════════════════════════ */
 
 let _sessionId = null;

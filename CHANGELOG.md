@@ -26,6 +26,10 @@
 - An update started over SSH no longer says that OpenSSH is missing.
 - The Update button finishes again. Since the web page's admin rights were narrowed it stopped at 54%, with the new code in place but without the database migration and the restart. If it may not finish, it now stops before changing anything and says what to do.
 
+### Changed
+- New front page with screenshots; the longer guides are now in `docs/`.
+- Removed scripts nothing used any more. `network_config.sh` is now in `scripts/`.
+
 ### Validation
 - User-tested A733 H.264/HEVC playback, Plex HLS.js streaming and combined UPnP browsing. Full CI and remaining integration tests are not yet verified.
 

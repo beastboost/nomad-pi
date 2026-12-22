@@ -397,7 +397,7 @@ app.include_router(media.stream_router, prefix="/api/media", tags=["media"])
 # Protect these routes
 app.include_router(media.router, prefix="/api/media", tags=["media"], dependencies=[Depends(auth.get_current_user_id)])
 # runtime_mode.system_runtime_guard was written, tested and documented in
-# DOCKER.md, but never attached to a router — so NOMAD_RUNTIME_MODE=server
+# docs/docker.md, but never attached to a router — so NOMAD_RUNTIME_MODE=server
 # enforced nothing and host-management routes stayed live inside a container.
 # /api/system/control/reboot in particular returned 200 and really did try to
 # reboot the host. Attached here, where every host-management route lives.

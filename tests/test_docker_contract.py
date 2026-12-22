@@ -17,7 +17,7 @@ def test_compose_declares_server_mode_and_persistent_data():
 
 
 def test_docker_docs_do_not_claim_native_host_management():
-    text = Path("DOCKER.md").read_text().lower()
+    text = Path("docs/docker.md").read_text().lower()
     assert "media/server runtime" in text
     assert "networkmanager" in text
     assert "systemd" in text

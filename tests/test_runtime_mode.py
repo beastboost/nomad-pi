@@ -42,7 +42,7 @@ async def test_server_mode_allows_stats(monkeypatch):
 
 
 # ── the guard must actually be attached to something ─────────────────────
-# system_runtime_guard was written, tested and documented in DOCKER.md but
+# system_runtime_guard was written, tested and documented in docs/docker.md but
 # never used as a dependency, so NOMAD_RUNTIME_MODE=server enforced nothing:
 # in a container /api/system/control/reboot returned 200 and genuinely tried
 # to reboot the host.
