@@ -6,6 +6,7 @@
 - Play a film or episode on another of the household's devices, and see who is watching what (`/api/playback/remote`): Nomad's own files first, then the connected Plex server. Nomad TV 0.6.0 and later registers itself while it is open.
 - Who is watching names the series, episode and IMDb ID of what was started on the device itself, and gives the position as it is now.
 - The remote can also seek, skip, change audio and subtitles, go to the next or previous episode, and move what is playing to another device (`/move`). `/continue` lists what is half watched.
+- `gpu_percent` in the dashboard statistics, on boards whose graphics driver reports it.
 - Trailers for a wall panel (`/api/playback/remote/trailer`), found at Plex and sent as pictures a small chip can decode. Needs ffmpeg and the Plex connection.
 - Whole films and episodes on a wall panel (`/api/playback/remote/watch`), from any position, with sound tracks, subtitles and progress. Plex makes its films small first; without Plex Pass that is the PC's processor, so a 1080p copy is taken before a 4K one.
 - `/api/playback/remote/devices` says when each device was last seen (`last_seen`), so that Media Mount can leave out the ones no longer used.

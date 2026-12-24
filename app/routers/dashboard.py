@@ -480,6 +480,24 @@ manager = ConnectionManager()
 # Network tracking for speed calculation
 last_network_check = {"time": 0, "bytes_sent": 0, "bytes_recv": 0}
 
+def get_gpu_percent(root: str = "/sys/class/devfreq") -> Optional[float]:
+    """How busy the graphics chip is, on boards whose driver says so.
+
+    Rockchip and other Mali boards have a devfreq device such as
+    "fb000000.gpu" with a "load" file: "37@700000000Hz". A Raspberry Pi and
+    most Allwinner boards have nothing like it, which is None and not 0.
+    """
+    try:
+        for name in sorted(os.listdir(root)):
+            if not any(word in name.lower() for word in ("gpu", "mali")):
+                continue
+            with open(os.path.join(root, name, "load"), "r") as f:
+                return min(100.0, max(0.0, float(f.read().split("@")[0].strip())))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def get_system_stats() -> Dict:
     """Get current system statistics"""
     try:
@@ -536,6 +554,7 @@ def get_system_stats() -> Dict:
         return {
             "cpu_percent": round(cpu_percent, 1),
             "cpu_temp": round(cpu_temp, 1) if cpu_temp else None,
+            "gpu_percent": get_gpu_percent(),
             "ram_percent": round(mem.percent, 1),
             "ram_used_mb": int(mem.used / 1024 / 1024),
             "ram_total_mb": int(mem.total / 1024 / 1024),
@@ -553,6 +572,7 @@ def get_system_stats() -> Dict:
         return {
             "cpu_percent": 0,
             "cpu_temp": None,
+            "gpu_percent": None,
             "ram_percent": 0,
             "ram_used_mb": 0,
             "ram_total_mb": 0,
