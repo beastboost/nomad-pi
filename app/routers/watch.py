@@ -188,13 +188,27 @@ def watch_progress(sid: str, body: WatchProgress, user_id: int = Depends(get_cur
     position = min(body.position, film["duration"]) if film["duration"] else body.position
     if "key" not in film:
         database.update_progress(user_id, film["path"], position, film["duration"])
-    elif film["duration"]:
+    else:
+        _tell_plex(film, position, body.state)
+        film["at"] = position
+    return {"saved": True}
+
+
+def _tell_plex(film: Dict[str, Any], position: float, state: str) -> None:
+    if film["duration"]:
         with plex.upstream("/:/timeline", {
             "ratingKey": film["key"], "key": f"/library/metadata/{film['key']}", "identifier": "com.plexapp.plugins.library",
-            "time": int(position * 1000), "duration": int(film["duration"] * 1000), "state": body.state,
+            "time": int(position * 1000), "duration": int(film["duration"] * 1000), "state": state,
         }, client_id=film["client"]) as answer:
             answer.read(8192)
-    return {"saved": True}
+
+
+def _let_go(film: Dict[str, Any], position: float) -> None:
+    """Ending a conversion is not enough: Plex keeps its place taken until it hears that the playing stopped."""
+    try:
+        _tell_plex(film, min(film.get("at", position), film["duration"]), "stopped")
+    except (HTTPException, OSError) as error:
+        logger.info("Plex did not hear of the end: %s", error)
 
 
 # ------------------------------------------------------------------ pictures and sound
@@ -260,10 +274,19 @@ class _PlexFilm:
         }
         self._list, self._closed = self._start, False
         try:
+            self._decide()
             self._begin(position)
         except BaseException:
             self.close()  # Plex may have begun already
             raise
+
+    def _decide(self) -> None:
+        """Without a decision Plex starts only when nothing else is playing, else it answers 400 ("session lacking decision")."""
+        try:
+            with plex.upstream(plex.PREFIX + "decision", self._start[1], client_id=self.sid) as answer:
+                answer.read(1024 * 1024)
+        except (HTTPException, OSError) as error:
+            logger.info("Plex gave no decision: %s", error)  # the start itself tells whether that matters
 
     def _begin(self, position: float) -> None:
         text = self._playlist()
@@ -353,7 +376,7 @@ def _may_pass(error: HTTPException) -> bool:
 
 
 def _convert(film: Dict[str, Any], position: float, subtitles: bool) -> _PlexFilm:
-    """Plex answers 400 to a new conversion while it is still ending the one before, which is what every jump in a film is."""
+    """Every jump in a film is a new conversion, and Plex answers 400 while it counts the one before as playing."""
     until = time.monotonic() + PATIENCE
     while True:
         try:
@@ -362,6 +385,7 @@ def _convert(film: Dict[str, Any], position: float, subtitles: bool) -> _PlexFil
             if not _may_pass(error) or time.monotonic() > until:
                 raise
             logger.info("%s; asking again", error.detail)
+            _let_go(film, position)
         time.sleep(0.7)
 
 
@@ -465,7 +489,10 @@ def watch_stream(
                     **({"audioStreamID": audio[1:]} if audio != "off" else {}), "subtitleStreamID": "0" if subtitles == "off" else subtitles[1:], "allParts": 1,
                 }, method="PUT") as answer:
                     answer.read(4096)
+            if "at" in film:
+                _let_go(film, position)
             source = _convert(film, position, subtitles != "off")
+            film["at"] = position
             line = command(["-f", "mpegts", "-i", "pipe:0"], width, height, quality, late=source.late)
         else:
             line = _command_for_file(film, position, width, height, quality, audio if audio != "off" else "a0", subtitles)

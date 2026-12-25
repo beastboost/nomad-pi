@@ -238,41 +238,54 @@ def test_a_film_from_plex(client, server, tmp_path):
     assert sum(path.endswith("/stop") for _, path, _ in server.asked) == 2
 
 
-def refusing(server, monkeypatch, code=400, after=1.0, segments=0):
-    """Plex as it really is: no new conversion while the last one is there, or was a moment ago."""
-    plain, live, ended = watch.plex.upstream, set(), [0.0]
+def refusing(server, monkeypatch, code=400, decides=True, hears=True, segments=0):
+    """Plex as its log shows it: whoever plays keeps the place until "stopped" is reported (ending the conversion does not free it), and
+    without a decision nobody else may start."""
+    plain, live, taken, decided = watch.plex.upstream, set(), set(), set()
     left = [segments]
 
     def upstream(path, params=None, **more):
+        if path.endswith("/decision"):
+            server.asked.append(("GET", path, dict(params)))
+            if not decides:
+                raise HTTPException(502, "Plex upstream returned HTTP 404")
+            decided.add(params["session"])
+            return Answer(b"{}")
         if path.endswith("start.m3u8") and params["session"] not in live:
-            if live or time.monotonic() - ended[0] < after:
+            if taken and params["session"] not in decided:
                 server.refused += 1
                 raise HTTPException(502, f"Plex upstream returned HTTP {code}")
             live.add(params["session"])
+            taken.add(params["session"])
         if path.endswith("/stop"):
             time.sleep(0.2)
-            if params["session"] in live:
-                live.remove(params["session"])
-                ended[0] = time.monotonic()
+            live.discard(params["session"])
+        if path == "/:/timeline" and params["state"] == "stopped" and hears:
+            taken.clear()
         if path.endswith(".ts") and left[0]:
             left[0] -= 1
             raise HTTPException(502, "Plex upstream returned HTTP 404")
         return plain(path, params, **more)
     server.refused = 0
     monkeypatch.setattr(watch.plex, "upstream", upstream)
-    return live
+    return live, taken
 
 
-def test_a_jump_waits_until_plex_lets_go_of_the_old_place(client, server, monkeypatch, tmp_path):
-    live = refusing(server, monkeypatch, segments=2)
+@pytest.mark.parametrize("decides, hears", [(True, True), (True, False), (False, True)])
+def test_jumps(client, server, monkeypatch, tmp_path, decides, hears):
+    live, _ = refusing(server, monkeypatch, decides=decides, hears=hears, segments=2)
     begun = client.post(ALL + "/watch", json=FILM).json()
+    at = f"{ALL}/watch/{begun['id']}"
     # The first stream is still open, as when the panel's goodbye has not arrived yet.
     first = watch.watch_stream(begun["id"], position=0, audio=None, subtitles=None, width=720, height=400, quality=7, user_id=1)
     assert len(live) == 1
-    answer = client.get(f"{ALL}/watch/{begun['id']}/stream", params={"position": 21})
-    assert answer.status_code == 200 and server.refused >= 1
-    seen, _ = colours(pictures(answer.content)[0], tmp_path)
-    assert seen[0] == "blue"
+    client.post(at + "/progress", json={"position": 4, "state": "playing"})
+    for place, colour in ((21, "blue"), (1, "red"), (21, "blue")):
+        answer = client.get(at + "/stream", params={"position": place})
+        assert answer.status_code == 200 and server.refused == 0
+        assert colours(pictures(answer.content)[0], tmp_path)[0][0] == colour
+    told = [p for _, path, p in server.asked if path == "/:/timeline" and p["state"] == "stopped"]
+    assert [p["time"] for p in told] == [4000, 21000, 1000]  # where it was, not where it goes
     assert first._film._process.returncode is not None  # and the old one is gone
     until = time.monotonic() + 3
     while live and time.monotonic() < until:
@@ -280,13 +293,21 @@ def test_a_jump_waits_until_plex_lets_go_of_the_old_place(client, server, monkey
     assert not live
 
 
+def test_a_place_left_taken(client, server, monkeypatch):
+    """As after a panel that lost its power: the first try is refused, then Plex is told."""
+    _, taken = refusing(server, monkeypatch, decides=False)
+    taken.add("before the power cut")
+    begun = client.post(ALL + "/watch", json=FILM).json()
+    assert client.get(f"{ALL}/watch/{begun['id']}/stream").status_code == 200 and server.refused == 1
+
+
 def test_plex_that_does_not_come_round(client, server, monkeypatch):
     monkeypatch.setattr(watch, "PATIENCE", 1)
     begun = client.post(ALL + "/watch", json=FILM).json()
     at = f"{ALL}/watch/{begun['id']}/stream"
-    refusing(server, monkeypatch).add("somebody else")
+    refusing(server, monkeypatch, decides=False, hears=False)[1].add("somebody else")
     assert client.get(at).status_code == 502 and server.refused > 1
-    refusing(server, monkeypatch, code=401).add("somebody else")
+    refusing(server, monkeypatch, code=401, decides=False, hears=False)[1].add("somebody else")
     assert client.get(at).status_code == 502 and server.refused == 1  # asking again would not help
 
 
