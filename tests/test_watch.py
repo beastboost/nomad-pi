@@ -238,6 +238,58 @@ def test_a_film_from_plex(client, server, tmp_path):
     assert sum(path.endswith("/stop") for _, path, _ in server.asked) == 2
 
 
+def refusing(server, monkeypatch, code=400, after=1.0, segments=0):
+    """Plex as it really is: no new conversion while the last one is there, or was a moment ago."""
+    plain, live, ended = watch.plex.upstream, set(), [0.0]
+    left = [segments]
+
+    def upstream(path, params=None, **more):
+        if path.endswith("start.m3u8") and params["session"] not in live:
+            if live or time.monotonic() - ended[0] < after:
+                server.refused += 1
+                raise HTTPException(502, f"Plex upstream returned HTTP {code}")
+            live.add(params["session"])
+        if path.endswith("/stop"):
+            time.sleep(0.2)
+            if params["session"] in live:
+                live.remove(params["session"])
+                ended[0] = time.monotonic()
+        if path.endswith(".ts") and left[0]:
+            left[0] -= 1
+            raise HTTPException(502, "Plex upstream returned HTTP 404")
+        return plain(path, params, **more)
+    server.refused = 0
+    monkeypatch.setattr(watch.plex, "upstream", upstream)
+    return live
+
+
+def test_a_jump_waits_until_plex_lets_go_of_the_old_place(client, server, monkeypatch, tmp_path):
+    live = refusing(server, monkeypatch, segments=2)
+    begun = client.post(ALL + "/watch", json=FILM).json()
+    # The first stream is still open, as when the panel's goodbye has not arrived yet.
+    first = watch.watch_stream(begun["id"], position=0, audio=None, subtitles=None, width=720, height=400, quality=7, user_id=1)
+    assert len(live) == 1
+    answer = client.get(f"{ALL}/watch/{begun['id']}/stream", params={"position": 21})
+    assert answer.status_code == 200 and server.refused >= 1
+    seen, _ = colours(pictures(answer.content)[0], tmp_path)
+    assert seen[0] == "blue"
+    assert first._film._process.returncode is not None  # and the old one is gone
+    until = time.monotonic() + 3
+    while live and time.monotonic() < until:
+        time.sleep(0.02)
+    assert not live
+
+
+def test_plex_that_does_not_come_round(client, server, monkeypatch):
+    monkeypatch.setattr(watch, "PATIENCE", 1)
+    begun = client.post(ALL + "/watch", json=FILM).json()
+    at = f"{ALL}/watch/{begun['id']}/stream"
+    refusing(server, monkeypatch).add("somebody else")
+    assert client.get(at).status_code == 502 and server.refused > 1
+    refusing(server, monkeypatch, code=401).add("somebody else")
+    assert client.get(at).status_code == 502 and server.refused == 1  # asking again would not help
+
+
 @pytest.mark.parametrize("prefix", ["http://evil.example/", "/library/parts/1/1/file.mkv?x=", "../../../../../x/"])
 def test_opens_only_its_own_conversion(client, server, prefix):
     begun = client.post(ALL + "/watch", json=FILM).json()

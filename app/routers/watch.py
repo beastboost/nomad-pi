@@ -39,6 +39,7 @@ router = APIRouter(prefix="/api/playback/remote", tags=["watch"])
 SOUND = 24000
 TRACKS = 24                 # as many as the panel shows
 KEEP = 8 * 3600             # a film that was paused at dinner can go on
+PATIENCE = 20               # seconds for Plex to come round, when it refuses at first
 LANGUAGES = {"eng": "English", "en": "English", "fra": "French", "fre": "French", "deu": "German", "ger": "German", "spa": "Spanish", "ita": "Italian",
              "jpn": "Japanese", "kor": "Korean", "por": "Portuguese", "dut": "Dutch", "nld": "Dutch", "pol": "Polish", "rus": "Russian", "chi": "Chinese",
              "zho": "Chinese", "swe": "Swedish", "dan": "Danish", "nor": "Norwegian", "fin": "Finnish", "ara": "Arabic", "hin": "Hindi", "tur": "Turkish"}
@@ -258,6 +259,13 @@ class _PlexFilm:
             **({"subtitles": "burn", "subtitleSize": 150} if subtitles else {"subtitles": "none", "subtitleStreamID": 0}),
         }
         self._list, self._closed = self._start, False
+        try:
+            self._begin(position)
+        except BaseException:
+            self.close()  # Plex may have begun already
+            raise
+
+    def _begin(self, position: float) -> None:
         text = self._playlist()
         if "#EXT-X-STREAM-INF" in text:
             self._list = self._address(next(line for line in text.splitlines() if line and not line.startswith("#")))
@@ -269,7 +277,6 @@ class _PlexFilm:
             time.sleep(1)
             self._segments = self._read(self._playlist())
         if not self._segments:
-            self.close()
             raise HTTPException(503, "Plex could not convert it")
         self.first, begins = 0, 0.0
         for i, (length, _) in enumerate(self._segments):
@@ -316,7 +323,15 @@ class _PlexFilm:
         i, waited = self.first, 0
         while not self._closed:
             if i < len(self._segments):
-                yield self._get(self._segments[i][1], 32 * 1024 * 1024)
+                try:
+                    piece = self._get(self._segments[i][1], 32 * 1024 * 1024)
+                except HTTPException as error:  # far from the last one, Plex first has to begin again there
+                    if not _may_pass(error) or waited > PATIENCE:
+                        raise
+                    time.sleep(1)
+                    waited += 1
+                    continue
+                yield piece
                 i, waited = i + 1, 0
             elif self._complete or waited > 60:
                 return
@@ -331,11 +346,30 @@ class _PlexFilm:
             plex._stop_remote(self.sid)
 
 
+def _may_pass(error: HTTPException) -> bool:
+    """Whether Plex refused in a way that is over in a moment."""
+    found = re.search(r"returned HTTP (\d+)", str(error.detail))
+    return bool(found) and found.group(1) not in ("401", "403")
+
+
+def _convert(film: Dict[str, Any], position: float, subtitles: bool) -> _PlexFilm:
+    """Plex answers 400 to a new conversion while it is still ending the one before, which is what every jump in a film is."""
+    until = time.monotonic() + PATIENCE
+    while True:
+        try:
+            return _PlexFilm(film, position, subtitles)
+        except HTTPException as error:
+            if not _may_pass(error) or time.monotonic() > until:
+                raise
+            logger.info("%s; asking again", error.detail)
+        time.sleep(0.7)
+
+
 class _Film:
     """What ffmpeg writes. Ends everything as soon as the panel leaves, even before the first piece was sent."""
 
     def __init__(self, process: subprocess.Popen, source: Optional[_PlexFilm] = None):
-        self._process, self._source, self._done = process, source, threading.Lock()
+        self._process, self._source, self._done, self._stopped = process, source, threading.Lock(), threading.Event()
         if source:
             threading.Thread(target=self._feed, daemon=True).start()
         self.first = process.stdout.read1(65536)
@@ -372,7 +406,20 @@ class _Film:
         self._process.stdout.close()
         _running.release()
         if self._source:  # asks Plex to stop, which may take a while
-            threading.Thread(target=self._source.close, daemon=True).start()
+            threading.Thread(target=self._stop_source, daemon=True).start()
+        else:
+            self._stopped.set()
+
+    def _stop_source(self) -> None:
+        try:
+            self._source.close()
+        finally:
+            self._stopped.set()
+
+    def finish(self, wait: float) -> None:
+        """Ends it, and gives Plex the time to end its part."""
+        self.close()
+        self._stopped.wait(wait)
 
 
 class _Watching(StreamingResponse):
@@ -403,7 +450,12 @@ def watch_stream(
             raise HTTPException(400, "It has no such track")
     before = {kind: next((t["id"] for t in film[kind] if t["on"]), "off") for kind in ("audio", "subtitles")}
     audio, subtitles = audio or before["audio"], subtitles or before["subtitles"]
-    if not _running.acquire(blocking=False):
+    # A film is watched in one place at a time: what it sent before ends first.
+    with _lock:
+        previous = film.pop("live", None)
+    if previous:
+        previous.finish(8)
+    if not _running.acquire(timeout=3):
         raise HTTPException(503, "Something else is playing already")
     source = None
     try:
@@ -413,7 +465,7 @@ def watch_stream(
                     **({"audioStreamID": audio[1:]} if audio != "off" else {}), "subtitleStreamID": "0" if subtitles == "off" else subtitles[1:], "allParts": 1,
                 }, method="PUT") as answer:
                     answer.read(4096)
-            source = _PlexFilm(film, position, subtitles != "off")
+            source = _convert(film, position, subtitles != "off")
             line = command(["-f", "mpegts", "-i", "pipe:0"], width, height, quality, late=source.late)
         else:
             line = _command_for_file(film, position, width, height, quality, audio if audio != "off" else "a0", subtitles)
@@ -432,4 +484,8 @@ def watch_stream(
     if not pictures.first:  # it ended without a picture
         pictures.close()
         raise HTTPException(503, "It could not be played")
+    with _lock:
+        other, film["live"] = film.get("live"), pictures
+    if other:  # two asked at the same time: the last one counts
+        other.close()
     return _Watching(pictures)
